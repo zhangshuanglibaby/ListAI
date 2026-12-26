@@ -1,0 +1,27 @@
+# Local environment and credentials
+.DS_Store
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+.venv/
+__pycache__/
+.pytest_cache/
+.ruff_cache/
+node_modules/
+dist/
+coverage/
+
+# Local business data, generated artifacts and traces
+/var/
+/storage/
+/uploads/
+/exports/
+/logs/
+*.log
+*.sqlite*
+/evals/runs/
+
+# Private designs, discussion notes and screenshots stay local
+/docs/
