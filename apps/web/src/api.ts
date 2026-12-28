@@ -258,3 +258,119 @@ export async function resetDemo(
     csrfToken,
   )
 }
+
+export interface Supplier {
+  supplier_id: string
+  scope_id: string
+  name: string
+  description: string | null
+  status: 'active' | 'disabled'
+  revision: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SupplierListPayload {
+  items: Supplier[]
+  next_cursor: string | null
+}
+
+export interface RevisionConflictPayload {
+  code: string
+  message?: string
+  supplier_id?: string
+  expected_revision?: number
+  current_revision?: number
+  current?: Supplier
+}
+
+export type SupplierUpdateOutcome =
+  | { ok: true; data: Supplier }
+  | { ok: false; status: number; message: string; conflict: RevisionConflictPayload | null }
+
+function buildQuery(params: Record<string, string | number | null | undefined>): string {
+  const search = new URLSearchParams()
+  for (const [key, value] of Object.entries(params)) {
+    if (value === null || value === undefined || value === '') continue
+    search.set(key, String(value))
+  }
+  const query = search.toString()
+  return query ? `?${query}` : ''
+}
+
+export async function fetchSuppliers(params: {
+  scopeId?: string | null
+  status?: string
+  q?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<SupplierListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    status: params.status ?? 'active',
+    q: params.q ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<SupplierListPayload>(`/api/v1/suppliers${query}`)
+}
+
+export async function createSupplier(
+  body: { name: string; description?: string | null; scope_id?: string | null },
+  csrfToken: string,
+): Promise<ApiResult<Supplier>> {
+  return postJson<Supplier>('/api/v1/suppliers', body, csrfToken)
+}
+
+export async function updateSupplier(
+  supplierId: string,
+  body: {
+    name?: string
+    description?: string | null
+    status?: string
+    expected_revision: number
+  },
+  csrfToken: string,
+  scopeId?: string | null,
+): Promise<SupplierUpdateOutcome> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  try {
+    const response = await fetch(
+      `/api/v1/suppliers/${encodeURIComponent(supplierId)}${query}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'X-CSRF-Token': csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    if (response.ok) {
+      return { ok: true, data: (await response.json()) as Supplier }
+    }
+    let payload: unknown = null
+    try {
+      payload = await response.json()
+    } catch {
+      // 非 JSON 响应按普通错误处理
+    }
+    const record = (payload ?? {}) as RevisionConflictPayload & { message?: string }
+    const conflict = record.code === 'REVISION_CONFLICT' ? record : null
+    const message =
+      typeof record.message === 'string' && record.message
+        ? record.message
+        : '操作失败，请重试。'
+    return { ok: false, status: response.status, message, conflict }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      conflict: null,
+    }
+  }
+}
