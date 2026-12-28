@@ -1,12 +1,12 @@
 # ListAI 本地启动与运行状态检查（任务 01）
 
-本仓库只实现任务 #1 的最小可运行骨架：维护者从空库启动 ListAI，并在浏览器确认本地应用是否可用。不包含登录、商品、模型、助手或 Shopify 功能；不需要店铺、外部模型或云服务凭据。
+本仓库实现任务 #1 的最小可运行骨架与任务 #2 的 admin 登录与会话撤销：维护者从空库启动 ListAI，在浏览器确认本地应用是否可用，并使用唯一 admin 账号登录、刷新恢复会话与主动退出。不包含商品、导入、模型、助手或 Shopify 功能；不需要店铺、外部模型或云服务凭据。
 
 ## 目录组成
 
 | 路径 | 说明 |
 | --- | --- |
-| `apps/api/` | Python 3.15 + FastAPI + SQLAlchemy 2 + psycopg 3 + Alembic。公开探针仅 `GET /api/v1/health`；本地故障定位使用 `python -m app.diagnostics`。 |
+| `apps/api/` | Python 3.15 + FastAPI + SQLAlchemy 2 + psycopg 3 + Alembic。公开探针仅 `GET /api/v1/health`；会话接口为 `POST/GET/DELETE /api/v1/session`；本地故障定位使用 `python -m app.diagnostics`，凭据生成使用 `python -m app.credentials`。 |
 | `apps/web/` | Vue 3 + TypeScript + Vite。容器内由 `server.mjs` 提供静态页面并把 `/api` 代理到 API 服务。 |
 | `infra/postgres/init.sql` | 空数据卷首次初始化时创建 `vector` 扩展。 |
 | `tests/` | 可复现的自动化测试与运行步骤，详见 `tests/README.md`。 |
@@ -133,6 +133,12 @@ pnpm --filter @listai/web typecheck
 | `POSTGRES_DB` | `listai` | 数据库名 |
 | `DATABASE_URL` | 空 | 可选，显式覆盖连接串（`postgresql://` 会自动改用 psycopg 3 驱动） |
 | `LISTAI_PRIVATE_DATA_DIR` | `/data/private` | 私有卷挂载路径，仅本地诊断使用 |
+| `LISTAI_ADMIN_USERNAME` | `admin` | 唯一 admin 用户名，由服务端注入 |
+| `LISTAI_ADMIN_PASSWORD_SALT` | 空 | admin 密码盐；未注入时登录一律按失败处理 |
+| `LISTAI_ADMIN_PASSWORD_HASH` | 空 | admin 密码散列（PBKDF2-HMAC-SHA256，迭代 600000，十六进制小写）；未注入时登录一律按失败处理 |
+| `LISTAI_ALLOWED_ORIGIN` | `http://127.0.0.1:5173,http://localhost:5173` | 允许的写操作来源，多个来源用逗号分隔 |
+| `LISTAI_SESSION_TTL_SECONDS` | `28800` | 会话有效期（秒） |
+| `LISTAI_LOGIN_FAILURE_WINDOW_SECONDS` | `900` | 连续登录失败计数的统计窗口（秒） |
 
 仓库不提交任何 `.env`、真实凭据或密钥；如需覆盖本地配置，请在本地 shell 中导出环境变量。
 
@@ -142,3 +148,58 @@ pnpm --filter @listai/web typecheck
 - 不连接真实店铺、云对象存储、公开图链或付费模型；无外部发布。
 - 运行阶段无外网依赖：镜像构建完成后，依赖已固化在镜像内。
 - `compose.yaml` 不使用特权模式、宿主网络、宿主 IPC/PID、额外能力、设备映射或项目外挂载。
+
+## 10. admin 登录与会话撤销（任务 02）
+
+唯一账号 admin 的凭据由服务端注入；不提供注册与角色切换。
+
+### 10.1 生成并注入凭据
+
+仓库不提交任何密码散列；未注入凭据时登录一律按失败处理（401）。
+
+```bash
+# 在 API 容器内交互输入密码，输出可直接 export 的环境变量
+docker compose exec api python -m app.credentials
+
+# 本地开发（不进容器）
+cd apps/api && uv run --project ../.. python -m app.credentials
+```
+
+把输出的三行 `export` 到启动服务的 shell，再执行第 2 节的 `docker compose up -d --build`。
+散列算法为 PBKDF2-HMAC-SHA256，迭代 600000，十六进制小写；盐按注入值原样参与派生，
+同时兼容按十六进制解码后的盐。
+
+### 10.2 接口契约
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `POST /api/v1/session` | 请求体 `{"username": "...", "password": "..."}`；成功返回 200，并通过 `Set-Cookie` 下发 `listai_session`（带 `HttpOnly` 与 `SameSite=Lax`）；响应体不含密码、散列或会话摘要 |
+| `GET /api/v1/session` | 未登录、会话无效、已过期或已撤销返回 401；有效返回 200 且包含非空字符串 `csrf_token` |
+| `DELETE /api/v1/session` | 写操作：必须同时校验 `Origin` 与 `X-CSRF-Token`；缺少或错误时返回 403；校验通过后撤销会话并返回 204 |
+
+- 登录失败（用户名不存在或密码错误）统一返回 401，错误体的 `code` 与 `message` 完全相同；
+- 同一来源连续失败 5 次后，第 6 次及之后的登录请求返回 429（含凭据正确的请求），成功登录会清空该来源计数；
+- 退出、过期或撤销后，旧 Cookie 再次访问 `GET /api/v1/session` 返回 401；
+- 服务端只保存会话摘要：`sessions` 表包含 `token_digest`、`expires_at`、`revoked_at`，不保存原始令牌；
+- `GET /api/v1/health` 保持任务 01 的行为：最小状态、固定响应体、不含敏感内容；
+- 日志只记录结果与来源，不记录密码、会话令牌或密码散列。
+
+### 10.3 页面行为
+
+- 未登录显示登录页：用户名与密码都不预填，密码提交后立即清空；
+- 登录成功后进入受保护页面，显示当前会话并提供“退出登录”；
+- 退出后回到登录入口；点击“刷新重查”会重新检查存活状态与会话。
+
+### 10.4 迁移
+
+会话表由 `apps/api/migrations/versions/0002_sessions.py` 创建，执行第 2 节的 `alembic upgrade head` 后生效。
+
+### 10.5 会话测试
+
+```bash
+# 不需要 Docker 的契约测试
+uv run pytest tests/test_session_contract.py -v
+
+# 需要 Docker 的端到端测试（隔离 Compose 项目，注入测试凭据）
+uv run pytest tests/test_session_stack.py -v
+```
