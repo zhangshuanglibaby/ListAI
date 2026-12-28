@@ -114,3 +114,147 @@ export async function logout(csrfToken: string): Promise<boolean> {
     return false
   }
 }
+
+export interface ModuleItem {
+  key: string
+  name: string
+  enabled: boolean
+  description?: string
+}
+
+export interface ScopeItem {
+  scope_id: string
+  kind: string
+  name: string
+  demo_id?: string | null
+}
+
+export interface TodoList {
+  total: number
+  items: unknown[]
+}
+
+export interface WorkbenchPayload {
+  scope_id: string
+  scope?: ScopeItem
+  modules: ModuleItem[]
+  todos: TodoList
+  samples: string[]
+  empty_state?: { actions: string[] }
+}
+
+export interface SettingsPayload {
+  store: { mode: string; market: string; language: string; currency: string }
+  model: { mode: string }
+  rules_source: string
+}
+
+export interface DemoCreated {
+  demo_id: string
+  scope_id: string
+  sample_manifest: { files: string[]; count: number }
+}
+
+export interface ResetResult {
+  status: string
+  scope_id: string
+  impact: Record<string, number>
+}
+
+export type ApiResult<T> =
+  | { ok: true; data: T }
+  | { ok: false; status: number; message: string }
+
+async function getJson<T>(path: string): Promise<ApiResult<T>> {
+  try {
+    const response = await fetch(path, {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+    })
+    if (response.ok) {
+      return { ok: true, data: (await response.json()) as T }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      message: await readErrorMessage(response, '读取失败，请重试。'),
+    }
+  } catch {
+    return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
+  }
+}
+
+function newIdempotencyKey(): string {
+  const source = globalThis.crypto
+  if (source && typeof source.randomUUID === 'function') {
+    return source.randomUUID()
+  }
+  return `idem-${Date.now()}-${Math.random().toString(16).slice(2)}`
+}
+
+async function postJson<T>(
+  path: string,
+  body: unknown,
+  csrfToken: string,
+): Promise<ApiResult<T>> {
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    if (response.ok) {
+      return { ok: true, data: (await response.json()) as T }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      message: await readErrorMessage(response, '操作失败，请重试。'),
+    }
+  } catch {
+    return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
+  }
+}
+
+export async function fetchSettings(): Promise<ApiResult<SettingsPayload>> {
+  return getJson<SettingsPayload>('/api/v1/settings')
+}
+
+export async function fetchScopes(): Promise<ApiResult<{ scopes: ScopeItem[] }>> {
+  return getJson<{ scopes: ScopeItem[] }>('/api/v1/scopes')
+}
+
+export async function fetchWorkbench(
+  scopeId?: string | null,
+): Promise<ApiResult<WorkbenchPayload>> {
+  const query = scopeId ? `?scope_id=${encodeURIComponent(scopeId)}` : ''
+  return getJson<WorkbenchPayload>(`/api/v1/workbench${query}`)
+}
+
+export async function createDemo(
+  name: string,
+  csrfToken: string,
+): Promise<ApiResult<DemoCreated>> {
+  return postJson<DemoCreated>('/api/v1/demos', { name }, csrfToken)
+}
+
+export async function resetDemo(
+  demoId: string,
+  body: { confirm: boolean; scope_id?: string },
+  csrfToken: string,
+): Promise<ApiResult<ResetResult>> {
+  return postJson<ResetResult>(
+    `/api/v1/demos/${encodeURIComponent(demoId)}/reset`,
+    body,
+    csrfToken,
+  )
+}

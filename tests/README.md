@@ -72,7 +72,45 @@ pnpm install
 pnpm --filter @listai/web typecheck
 ```
 
-## 6. 运行全部测试
+## 6. 工作台与演示实例契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_workbench_contract.py -v
+```
+
+用内存替身替换会话存储与工作台存储，逐条断言任务 03 的接口契约：
+- `GET /api/v1/settings` 只返回模拟美国站（`simulated`/`US`/`en`/`USD`）、非空模型模式与非空规则来源，
+  响应体任何层级都不含 `token`、`secret`、`password`、`api_key`、`access_key`、`credential`、
+  `shop_domain`、`private_key` 等字段名；未登录访问返回 401；
+- `GET /api/v1/workbench` 返回非空 `scope_id`、恰好 8 个模块（`workspace`、`products`、`ai`、`review`、
+  `listings`、`knowledge`、`lab`、`settings`），只有 `workspace` 与 `settings` 的 `enabled` 为 true；
+  `todos.total` 等于 `todos.items` 长度；普通范围 `samples` 为空；`total` 为 0 时 `empty_state.actions`
+  同时包含 `import` 与 `demo`；未知范围返回 404；
+- `POST /api/v1/demos` 返回 201、非空 `demo_id` 与独立 `scope_id`、非空 `sample_manifest.files` 且
+  `count` 等于文件数；同键同体重试返回原摘要且不新增实例，同键改体返回 409；
+  缺少 `Idempotency-Key`、缺少 CSRF、来源不合法或名称为空时分别返回 400/403；
+- `POST /api/v1/demos/{demo_id}/reset`：`{"confirm": false}` 只返回 `status=preview` 与 `impact`，不执行重置；
+  `{"confirm": true, "scope_id": "<自身范围>"}` 返回 `status=reset` 与 `impact`，只清空该范围，实例保留；
+  同键同体重试返回原摘要且不重复执行，同键改体（含改成别的范围）返回 409；
+  对普通范围或另一个实例的范围一律返回 403 且不执行任何重置；未知实例返回 404；
+- 切换范围后响应只反映该范围，不出现其他范围的标识或名称；重置其中一个实例后，另一个实例与普通范围保留。
+
+## 7. 工作台与演示实例端到端测试（需要 Docker 与本地基础镜像）
+
+```bash
+uv run pytest tests/test_workbench_stack.py -v
+```
+
+使用唯一 Compose 项目名（`listai-workbench-it-<随机>`）与独立命名卷启动真实 API 与 PostgreSQL，
+注入测试凭据后执行 `alembic upgrade head`，结束后 `down -v` 清理。断言：
+- `demo_instances`、`demo_samples`、`idempotency_records` 三张表存在；
+- 在容器内按真实 HTTP 走完：登录 → 设置 → 普通范围工作台 → 创建两个演示实例 → 预览重置 →
+  确认重置其一 → 重放请求 → 改体冲突 → 拒绝普通范围与跨实例范围 → 核对另两者保留与范围切换隔离；
+- 样例只登记在 `demo_samples`（本地清单），重置后该范围样例清空、另一实例样例保留；
+- API 容器日志不含密码与密码散列。
+
+## 8. 运行全部测试
 
 ```bash
 uv run pytest tests -v
