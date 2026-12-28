@@ -48,7 +48,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from . import assets, products, suppliers, workspace
+from . import assets, extractions, model_modes, products, suppliers, workspace
 from .db import check_database
 from .login_throttle import login_throttle
 from .security import (
@@ -132,6 +132,9 @@ PRODUCT_NOT_FOUND_ERROR = {
     "code": "product_not_found",
     "message": "指定的商品不存在",
 }
+
+EXTRACTIONS_PATH = "/api/v1/extractions"
+EXTRACTION_CREATE_NAMESPACE = "extractions:create"
 
 ASSETS_PATH = "/api/v1/assets"
 ASSET_UPLOAD_NAMESPACE = "assets:upload"
@@ -217,6 +220,20 @@ class DemoResetRequest(BaseModel):
 
     confirm: bool = False
     scope_id: str | None = None
+
+
+class ExtractionRequest(BaseModel):
+    """文本提取请求体；多余字段忽略，输入全文不写入日志或记录。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    capability: str
+    mode: str
+    sample_id: str
+    input: str
+    input_digest: str
+    template_version: str
+    output_contract_version: str
 
 
 class SupplierCreateRequest(BaseModel):
@@ -387,8 +404,10 @@ async def _validation_error_handler(
 
     供应商与商品接口按任务 04、05 的契约使用 422 表示内容不合法；其余接口保持 400。
     """
-    if request.url.path.startswith(SUPPLIERS_PATH) or request.url.path.startswith(
-        PRODUCTS_PATH
+    if (
+        request.url.path.startswith(SUPPLIERS_PATH)
+        or request.url.path.startswith(PRODUCTS_PATH)
+        or request.url.path.startswith(EXTRACTIONS_PATH)
     ):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(INVALID_REQUEST_ERROR, 400)
@@ -544,11 +563,17 @@ def delete_session(request: Request) -> Response:
 
 @app.get("/api/v1/settings")
 def read_settings(request: Request) -> Response:
-    """设置页只读快照：模拟美国站、模型模式与规则来源。"""
+    """设置页只读快照：模拟美国站、模型角色与能力状态、规则来源。
+
+    模型部分只显示配置状态：角色、候选接入点、实际接入点、是否已配置凭据与
+    是否已实测；响应体任何层级都不含密钥、口令或带凭据的链接。
+    """
     _token_digest, error = _authenticate(request)
     if error is not None:
         return error
-    return _json(SETTINGS_PAYLOAD, 200)
+    payload = dict(SETTINGS_PAYLOAD)
+    payload["model"] = model_modes.settings_model_payload()
+    return _json(payload, 200)
 
 
 @app.get("/api/v1/workbench")
@@ -1384,3 +1409,131 @@ def read_asset_fallback_endpoint(
         return error
     LOGGER.info("asset read rejected: identifier is not a server generated identity")
     return _json(ASSET_NOT_FOUND_ERROR, 404)
+
+
+# --- 模型模式与文本提取（任务 14） -------------------------------------
+
+
+@app.post(EXTRACTIONS_PATH)
+def create_extraction_endpoint(payload: ExtractionRequest, request: Request) -> Response:
+    """按请求模式执行一次文本提取：回放只匹配内置夹具，实时必须先通过授权。
+
+    输入摘要与输入不一致时返回 422；回放未命中返回 409 且不联网；
+    实时缺授权返回 403 且不联网、不改用其他服务商。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    fingerprint = _fingerprint(EXTRACTION_CREATE_NAMESPACE, payload.model_dump())
+    replay = _replay_idempotent(EXTRACTION_CREATE_NAMESPACE, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    capability = payload.capability.strip()
+    mode = payload.mode.strip()
+    sample_id = payload.sample_id.strip()
+    template_version = payload.template_version.strip()
+    output_contract_version = payload.output_contract_version.strip()
+    text = payload.input
+
+    if capability != model_modes.TEXT_EXTRACTION_CAPABILITY:
+        return _json(
+            {
+                "code": model_modes.UNSUPPORTED_CAPABILITY_CODE,
+                "message": "本次只支持文本提取能力",
+            },
+            422,
+        )
+    if mode not in model_modes.VALID_MODES:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if not (sample_id and template_version and output_contract_version and text.strip()):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if not model_modes.digest_matches(text, payload.input_digest):
+        return _json(
+            {
+                "code": model_modes.INPUT_DIGEST_MISMATCH_CODE,
+                "message": "输入摘要与输入内容不一致",
+            },
+            422,
+        )
+
+    input_digest = model_modes.compute_input_digest(text)
+    if mode == model_modes.REPLAY_MODE:
+        outcome = model_modes.run_replay(
+            capability=capability,
+            sample_id=sample_id,
+            text=text,
+            input_digest=input_digest,
+            template_version=template_version,
+            output_contract_version=output_contract_version,
+        )
+    else:
+        outcome = model_modes.run_live(
+            capability=capability,
+            sample_id=sample_id,
+            text=text,
+            template_version=template_version,
+            output_contract_version=output_contract_version,
+        )
+
+    try:
+        extractions.record_call(outcome.record)
+    except extractions.ExtractionStoreError:
+        LOGGER.error("extraction record write failed: extraction storage unavailable")
+        # 成功结果必须留下调用记录；失败结果保留原错误码，不因存储故障改写。
+        if outcome.succeeded:
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "extraction finished (mode=%s, status=%s, duration_ms=%s)",
+        outcome.record.get("mode"),
+        outcome.record.get("status"),
+        outcome.record.get("duration_ms"),
+    )
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _finish_idempotent(
+        EXTRACTION_CREATE_NAMESPACE,
+        idem_key,
+        fingerprint,
+        outcome.status_code,
+        outcome.body,
+    )
+
+
+@app.get(EXTRACTIONS_PATH)
+def list_extractions_endpoint(
+    request: Request, cursor: str | None = None, limit: str | None = None
+) -> Response:
+    """按记录标识倒序分页返回调用记录；记录不含输入全文、口令或密钥。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = extractions.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > extractions.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    try:
+        items, next_cursor = extractions.list_calls(cursor, limit_value)
+    except extractions.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except extractions.ExtractionStoreError:
+        LOGGER.error("extraction listing failed: extraction storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json({"items": items, "next_cursor": next_cursor}, 200)
