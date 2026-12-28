@@ -374,3 +374,145 @@ export async function updateSupplier(
     }
   }
 }
+
+export type ProductArchiveStatus =
+  | 'DRAFT'
+  | 'INCOMPLETE'
+  | 'NEEDS_REVIEW'
+  | 'READY'
+  | 'ARCHIVED'
+
+export interface Product {
+  product_id: string
+  scope_id: string
+  internal_code: string
+  name: string
+  archive_status: ProductArchiveStatus
+  revision: number
+  created_at: string
+  updated_at: string
+}
+
+export interface ProductListPayload {
+  items: Product[]
+  next_cursor: string | null
+}
+
+export interface ProductConflictPayload {
+  code: string
+  message?: string
+  product_id?: string
+  expected_revision?: number
+  current_revision?: number
+  current?: Product
+}
+
+export type ProductUpdateOutcome =
+  | { ok: true; data: Product }
+  | {
+      ok: false
+      status: number
+      message: string
+      conflict: ProductConflictPayload | null
+    }
+
+export async function fetchProducts(params: {
+  scopeId?: string | null
+  archiveStatus?: string | null
+  internalCode?: string | null
+  q?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<ProductListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    archive_status: params.archiveStatus ?? null,
+    internal_code: params.internalCode ?? null,
+    q: params.q ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<ProductListPayload>(`/api/v1/products${query}`)
+}
+
+export async function fetchProduct(
+  productId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<Product>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<Product>(
+    `/api/v1/products/${encodeURIComponent(productId)}${query}`,
+  )
+}
+
+export async function createProduct(
+  body: { name: string; internal_code: string; scope_id?: string | null },
+  csrfToken: string,
+): Promise<ApiResult<Product>> {
+  return postJson<Product>('/api/v1/products', body, csrfToken)
+}
+
+export async function updateProduct(
+  productId: string,
+  body: { name?: string; expected_revision: number },
+  csrfToken: string,
+  scopeId?: string | null,
+): Promise<ProductUpdateOutcome> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(productId)}${query}`,
+      {
+        method: 'PATCH',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'X-CSRF-Token': csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    if (response.ok) {
+      return { ok: true, data: (await response.json()) as Product }
+    }
+    let payload: unknown = null
+    try {
+      payload = await response.json()
+    } catch {
+      // 非 JSON 响应按普通错误处理
+    }
+    const record = (payload ?? {}) as ProductConflictPayload & { message?: string }
+    const conflict =
+      record.code === 'REVISION_CONFLICT' || record.code === 'ARCHIVED_IMMUTABLE'
+        ? record
+        : null
+    const message =
+      typeof record.message === 'string' && record.message
+        ? record.message
+        : '操作失败，请重试。'
+    return { ok: false, status: response.status, message, conflict }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      conflict: null,
+    }
+  }
+}
+
+export async function archiveProduct(
+  productId: string,
+  expectedRevision: number,
+  csrfToken: string,
+  scopeId?: string | null,
+): Promise<ApiResult<Product>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return postJson<Product>(
+    `/api/v1/products/${encodeURIComponent(productId)}/archive${query}`,
+    { expected_revision: expectedRevision },
+    csrfToken,
+  )
+}
