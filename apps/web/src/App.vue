@@ -1,9 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import {
+  archiveProduct,
   createDemo,
+  createProduct,
   createSupplier,
   fetchHealth,
+  fetchProduct,
+  fetchProducts,
   fetchScopes,
   fetchSession,
   fetchSettings,
@@ -12,8 +16,11 @@ import {
   login,
   logout,
   resetDemo,
+  updateProduct,
   updateSupplier,
   type ModuleItem,
+  type Product,
+  type ProductConflictPayload,
   type ResetResult,
   type RevisionConflictPayload,
   type ScopeItem,
@@ -96,6 +103,38 @@ const editRevision = ref(0)
 const editError = ref('')
 const editConflict = ref<RevisionConflictPayload | null>(null)
 
+// 商品：范围必须显式选择；分页、状态过滤与选择都只作用于当前页
+const productScopeId = ref('')
+const productItems = ref<Product[]>([])
+const productNextCursor = ref<string | null>(null)
+const productPageCursors = ref<string[]>([])
+const productPageIndex = ref(1)
+const productStatus = ref('')
+const productCode = ref('')
+const productQuery = ref('')
+const productLoading = ref(false)
+const productBusy = ref(false)
+const productError = ref('')
+const productMessage = ref('')
+const selectedProductIds = ref<string[]>([])
+const newProductName = ref('')
+const newProductCode = ref('')
+const productDetail = ref<Product | null>(null)
+const productDetailLoading = ref(false)
+const productDetailError = ref('')
+const editProductName = ref('')
+const editProductRevision = ref(0)
+const editProductError = ref('')
+const editProductConflict = ref<ProductConflictPayload | null>(null)
+
+const ARCHIVE_STATUS_LABEL: Record<string, string> = {
+  DRAFT: '草稿（尚未核实）',
+  INCOMPLETE: '资料不完整',
+  NEEDS_REVIEW: '待审核',
+  READY: '就绪',
+  ARCHIVED: '已归档',
+}
+
 const STATUS_LABEL: Record<ServiceState, string> = {
   checking: '检查中',
   available: '可用',
@@ -160,6 +199,8 @@ function clearProtected() {
   demoError.value = ''
   demoMessage.value = ''
   clearSupplierState()
+  clearProductState()
+  productScopeId.value = ''
 }
 
 async function loadSettings() {
@@ -179,6 +220,10 @@ function applySnapshot(payload: WorkbenchPayload) {
   // 供应商列表跟随当前范围重新读取，不保留上一个范围的结果
   clearSupplierState()
   void loadSuppliers()
+  // 商品列表同样跟随当前范围：范围显式带在请求里，不混入其他实例
+  productScopeId.value = payload.scope_id
+  clearProductState()
+  void loadProducts()
 }
 
 async function loadSnapshot(scopeId?: string | null) {
@@ -544,6 +589,250 @@ async function disableSupplier(item: Supplier) {
   await loadSuppliers()
 }
 
+// 商品请求序号：只允许最新一次请求写入界面
+let productSeq = 0
+
+function clearProductState() {
+  productSeq += 1
+  productItems.value = []
+  productNextCursor.value = null
+  productPageCursors.value = []
+  productPageIndex.value = 1
+  productError.value = ''
+  productMessage.value = ''
+  selectedProductIds.value = []
+  productDetail.value = null
+  productDetailError.value = ''
+  editProductError.value = ''
+  editProductConflict.value = null
+}
+
+function resetProductPaging() {
+  productPageCursors.value = []
+  productPageIndex.value = 1
+}
+
+function currentPageCursor(): string | null {
+  const index = productPageIndex.value - 2
+  return index >= 0 ? (productPageCursors.value[index] ?? null) : null
+}
+
+async function loadProducts(options?: { cursor?: string | null; page?: number }) {
+  const scopeId = productScopeId.value
+  if (!scopeId) {
+    productError.value = '请先显式选择数据范围。'
+    return
+  }
+  const seq = ++productSeq
+  productLoading.value = true
+  productError.value = ''
+  // 换页或重新查询都会清空选择：换页不等于全选
+  selectedProductIds.value = []
+  const result = await fetchProducts({
+    scopeId,
+    archiveStatus: productStatus.value || null,
+    internalCode: productCode.value.trim() || null,
+    q: productQuery.value.trim() || null,
+    cursor: options?.cursor ?? null,
+  })
+  if (seq !== productSeq) return
+  productLoading.value = false
+  if (!result.ok) {
+    productError.value = result.message
+    return
+  }
+  productItems.value = Array.isArray(result.data.items) ? result.data.items : []
+  productNextCursor.value = result.data.next_cursor ?? null
+  productPageIndex.value = options?.page ?? 1
+}
+
+function searchProducts() {
+  resetProductPaging()
+  void loadProducts({ cursor: null, page: 1 })
+}
+
+function reloadCurrentProductPage() {
+  void loadProducts({ cursor: currentPageCursor(), page: productPageIndex.value })
+}
+
+function nextProductPage() {
+  const cursor = productNextCursor.value
+  if (!cursor) return
+  const cursors = [...productPageCursors.value]
+  cursors[productPageIndex.value - 1] = cursor
+  productPageCursors.value = cursors
+  void loadProducts({ cursor, page: productPageIndex.value + 1 })
+}
+
+function previousProductPage() {
+  if (productPageIndex.value <= 1) return
+  const page = productPageIndex.value - 1
+  const index = page - 2
+  const cursor = index >= 0 ? (productPageCursors.value[index] ?? null) : null
+  void loadProducts({ cursor, page })
+}
+
+function onProductScopeChange(event: Event) {
+  const target = event.target as HTMLSelectElement | null
+  if (!target) return
+  productScopeId.value = target.value
+  resetProductPaging()
+  clearProductState()
+  productScopeId.value = target.value
+  void loadProducts({ cursor: null, page: 1 })
+}
+
+function toggleProductSelection(productId: string) {
+  selectedProductIds.value = selectedProductIds.value.includes(productId)
+    ? selectedProductIds.value.filter((id) => id !== productId)
+    : [...selectedProductIds.value, productId]
+}
+
+function selectCurrentPageProducts() {
+  // 只选择当前页已加载的条目，不跨页、不代表全部结果
+  selectedProductIds.value = productItems.value.map((item) => item.product_id)
+}
+
+function clearProductSelection() {
+  selectedProductIds.value = []
+}
+
+function archiveStatusLabel(status: string): string {
+  return ARCHIVE_STATUS_LABEL[status] ?? status
+}
+
+async function submitCreateProduct() {
+  const current = session.value
+  const scopeId = productScopeId.value
+  if (!current) return
+  const name = newProductName.value.trim()
+  const internalCode = newProductCode.value.trim()
+  if (!scopeId) {
+    productError.value = '请先显式选择数据范围。'
+    return
+  }
+  if (!name) {
+    productError.value = '请填写商品名称。'
+    return
+  }
+  if (!internalCode) {
+    productError.value = '请填写内部商品编码。'
+    return
+  }
+  productBusy.value = true
+  productError.value = ''
+  productMessage.value = ''
+  const result = await createProduct(
+    { name, internal_code: internalCode, scope_id: scopeId },
+    current.csrf_token,
+  )
+  productBusy.value = false
+  if (!result.ok) {
+    productError.value = result.message
+    return
+  }
+  newProductName.value = ''
+  newProductCode.value = ''
+  productMessage.value = `已创建商品 ${result.data.name}（内部编码 ${result.data.internal_code}，档案状态 ${result.data.archive_status}）。`
+  resetProductPaging()
+  await loadProducts({ cursor: null, page: 1 })
+}
+
+async function openProductDetail(productId: string) {
+  const scopeId = productScopeId.value
+  if (!scopeId) return
+  productDetailLoading.value = true
+  productDetailError.value = ''
+  editProductConflict.value = null
+  editProductError.value = ''
+  const result = await fetchProduct(productId, scopeId)
+  productDetailLoading.value = false
+  if (!result.ok) {
+    productDetail.value = null
+    productDetailError.value = result.message
+    return
+  }
+  productDetail.value = result.data
+  editProductName.value = result.data.name
+  editProductRevision.value = result.data.revision
+}
+
+function closeProductDetail() {
+  productDetail.value = null
+  productDetailError.value = ''
+  editProductConflict.value = null
+  editProductError.value = ''
+}
+
+async function submitUpdateProduct() {
+  const current = session.value
+  const detail = productDetail.value
+  if (!current || !detail) return
+  const name = editProductName.value.trim()
+  if (!name) {
+    editProductError.value = '商品名称不能为空。'
+    return
+  }
+  productBusy.value = true
+  editProductError.value = ''
+  const result = await updateProduct(
+    detail.product_id,
+    { name, expected_revision: editProductRevision.value },
+    current.csrf_token,
+    productScopeId.value || null,
+  )
+  productBusy.value = false
+  if (result.ok) {
+    editProductConflict.value = null
+    productDetail.value = result.data
+    editProductName.value = result.data.name
+    editProductRevision.value = result.data.revision
+    productMessage.value = `已更新商品 ${result.data.name}（修订 ${result.data.revision}）。`
+    await reloadCurrentProductPage()
+    return
+  }
+  if (result.conflict) {
+    // 冲突：展示服务端最新修订，保留本地输入，不覆盖别人的修改
+    editProductConflict.value = result.conflict
+    editProductError.value = result.message
+    return
+  }
+  editProductError.value = result.message
+}
+
+function adoptServerProductValues() {
+  const serverSide = editProductConflict.value?.current
+  if (!serverSide) return
+  editProductName.value = serverSide.name
+  editProductRevision.value = serverSide.revision
+  editProductConflict.value = null
+  editProductError.value = ''
+}
+
+async function archiveProductItem(item: Product) {
+  const current = session.value
+  if (!current) return
+  productBusy.value = true
+  productError.value = ''
+  const result = await archiveProduct(
+    item.product_id,
+    item.revision,
+    current.csrf_token,
+    productScopeId.value || null,
+  )
+  productBusy.value = false
+  if (!result.ok) {
+    productError.value = result.message
+    await reloadCurrentProductPage()
+    return
+  }
+  productMessage.value = `已归档商品 ${result.data.name}：停止新处理，历史仍可读取。`
+  if (productDetail.value?.product_id === item.product_id) {
+    await openProductDetail(item.product_id)
+  }
+  await reloadCurrentProductPage()
+}
+
 onMounted(() => {
   navCollapsed.value = readPreference(NAV_COLLAPSED_KEY) === '1'
   void refresh()
@@ -885,6 +1174,266 @@ onMounted(() => {
                 </button>
               </div>
             </div>
+          </section>
+
+          <section
+            v-else-if="activeModule === 'products'"
+            class="card"
+            data-testid="products-panel"
+          >
+            <span class="label">商品</span>
+            <h2>标准商品</h2>
+            <p class="meta">
+              商品身份由服务端标识决定；名称可以重复，内部编码在同一范围内唯一。新建商品固定为草稿，尚未核实的商品不会显示为就绪。
+            </p>
+
+            <div class="scope-bar">
+              <label class="field">
+                <span>数据范围（显式选择）</span>
+                <select
+                  :value="productScopeId"
+                  data-testid="product-scope-select"
+                  @change="onProductScopeChange"
+                >
+                  <option
+                    v-for="item in scopes"
+                    :key="item.scope_id"
+                    :value="item.scope_id"
+                  >
+                    {{ item.name }}（{{ item.kind === 'demo' ? '演示实例' : '普通范围' }}）
+                  </option>
+                </select>
+              </label>
+            </div>
+
+            <form class="supplier-form" @submit.prevent="submitCreateProduct">
+              <label class="field">
+                <span>商品名称</span>
+                <input
+                  v-model="newProductName"
+                  type="text"
+                  data-testid="product-name"
+                  placeholder="例如：双肩背包 20L"
+                />
+              </label>
+              <label class="field">
+                <span>内部商品编码</span>
+                <input
+                  v-model="newProductCode"
+                  type="text"
+                  data-testid="product-code"
+                  placeholder="例如：BP-001"
+                />
+              </label>
+              <button type="submit" :disabled="productBusy" data-testid="product-create">
+                新增商品
+              </button>
+            </form>
+
+            <form class="supplier-form" @submit.prevent="searchProducts">
+              <label class="field">
+                <span>内部编码（精确匹配）</span>
+                <input v-model="productCode" type="text" data-testid="product-code-filter" />
+              </label>
+              <label class="field">
+                <span>名称包含</span>
+                <input v-model="productQuery" type="text" data-testid="product-query" />
+              </label>
+              <label class="field">
+                <span>档案状态</span>
+                <select v-model="productStatus" data-testid="product-status-filter">
+                  <option value="">除已归档外全部</option>
+                  <option value="DRAFT">草稿（尚未核实）</option>
+                  <option value="INCOMPLETE">资料不完整</option>
+                  <option value="NEEDS_REVIEW">待审核</option>
+                  <option value="READY">就绪</option>
+                  <option value="ARCHIVED">已归档</option>
+                  <option value="all">全部（含已归档）</option>
+                </select>
+              </label>
+              <button type="submit" :disabled="productLoading" data-testid="product-search">
+                查询
+              </button>
+            </form>
+
+            <p v-if="productError" class="error" role="alert" data-testid="product-error">
+              {{ productError }}
+            </p>
+            <p v-if="productMessage" class="meta" data-testid="product-message">
+              {{ productMessage }}
+            </p>
+            <p v-if="productLoading" class="meta">正在读取商品…</p>
+
+            <div class="supplier-actions">
+              <button
+                type="button"
+                data-testid="product-select-page"
+                @click="selectCurrentPageProducts"
+              >
+                全选本页
+              </button>
+              <button
+                type="button"
+                data-testid="product-clear-selection"
+                @click="clearProductSelection"
+              >
+                清空选择
+              </button>
+              <span class="meta" data-testid="product-selection-count">
+                已选择 {{ selectedProductIds.length }} 项（仅当前页，换页会清空）
+              </span>
+            </div>
+
+            <ul v-if="productItems.length" class="supplier-list" data-testid="product-list">
+              <li
+                v-for="item in productItems"
+                :key="item.product_id"
+                class="supplier-item"
+                :data-testid="'product-item-' + item.product_id"
+              >
+                <label class="field">
+                  <input
+                    type="checkbox"
+                    :checked="selectedProductIds.includes(item.product_id)"
+                    :data-testid="'product-select-' + item.product_id"
+                    @change="toggleProductSelection(item.product_id)"
+                  />
+                  <span class="supplier-name">{{ item.name }}</span>
+                </label>
+                <p class="supplier-title">
+                  <span class="badge" :data-status="item.archive_status">
+                    {{ archiveStatusLabel(item.archive_status) }}
+                  </span>
+                  <span class="meta">修订 {{ item.revision }}</span>
+                </p>
+                <p class="meta">内部编码：{{ item.internal_code }}</p>
+                <p class="meta">身份：{{ item.product_id }}</p>
+                <div class="supplier-actions">
+                  <button
+                    type="button"
+                    :disabled="productBusy"
+                    :data-testid="'product-open-' + item.product_id"
+                    @click="openProductDetail(item.product_id)"
+                  >
+                    打开详情
+                  </button>
+                  <button
+                    v-if="item.archive_status !== 'ARCHIVED'"
+                    type="button"
+                    :disabled="productBusy"
+                    :data-testid="'product-archive-' + item.product_id"
+                    @click="archiveProductItem(item)"
+                  >
+                    归档
+                  </button>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="meta" data-testid="product-empty">当前条件下没有商品。</p>
+
+            <div class="supplier-actions">
+              <button
+                type="button"
+                :disabled="productLoading || productPageIndex <= 1"
+                data-testid="product-prev"
+                @click="previousProductPage"
+              >
+                上一页
+              </button>
+              <span class="meta" data-testid="product-page">第 {{ productPageIndex }} 页</span>
+              <button
+                type="button"
+                :disabled="productLoading || !productNextCursor"
+                data-testid="product-next"
+                @click="nextProductPage"
+              >
+                下一页
+              </button>
+            </div>
+
+            <div v-if="productDetail" class="supplier-editor" data-testid="product-detail">
+              <h3>商品详情</h3>
+              <p class="meta">
+                名称：<span data-testid="product-detail-name">{{ productDetail.name }}</span>
+              </p>
+              <p class="meta">
+                内部编码：<span data-testid="product-detail-code">{{
+                  productDetail.internal_code
+                }}</span>
+              </p>
+              <p class="meta">
+                修订：<span data-testid="product-detail-revision">{{
+                  productDetail.revision
+                }}</span>
+              </p>
+              <p class="meta">
+                档案状态：<span data-testid="product-detail-status">{{
+                  archiveStatusLabel(productDetail.archive_status)
+                }}</span>
+              </p>
+              <p class="meta">范围：{{ productDetail.scope_id }}</p>
+
+              <template v-if="productDetail.archive_status !== 'ARCHIVED'">
+                <label class="field">
+                  <span>名称</span>
+                  <input v-model="editProductName" type="text" data-testid="product-edit-name" />
+                </label>
+                <p class="meta">
+                  基于修订 {{ editProductRevision }} 提交；修订不一致时只显示最新修订，不覆盖其他修改。
+                </p>
+                <div class="supplier-actions">
+                  <button
+                    type="button"
+                    :disabled="productBusy"
+                    data-testid="product-save"
+                    @click="submitUpdateProduct"
+                  >
+                    保存修改
+                  </button>
+                  <button type="button" data-testid="product-close" @click="closeProductDetail">
+                    关闭详情
+                  </button>
+                </div>
+              </template>
+              <template v-else>
+                <p class="meta" data-testid="product-archived-note">
+                  该商品已归档：停止新处理，历史仍可读取。
+                </p>
+                <button type="button" data-testid="product-close" @click="closeProductDetail">
+                  关闭详情
+                </button>
+              </template>
+
+              <p
+                v-if="editProductError"
+                class="error"
+                role="alert"
+                data-testid="product-edit-error"
+              >
+                {{ editProductError }}
+              </p>
+              <div v-if="editProductConflict" class="impact" data-testid="product-conflict">
+                <p class="message">
+                  该商品已被其他修改更新（当前修订
+                  {{ editProductConflict.current_revision ?? '未知' }}），本次修改未写入；下方输入仍保留你的本地内容。
+                </p>
+                <ul class="plain-list">
+                  <li>服务端名称：{{ editProductConflict.current?.name ?? '—' }}</li>
+                  <li>服务端档案状态：{{ editProductConflict.current?.archive_status ?? '—' }}</li>
+                </ul>
+                <button
+                  type="button"
+                  data-testid="product-conflict-adopt"
+                  @click="adoptServerProductValues"
+                >
+                  载入服务端当前值
+                </button>
+              </div>
+            </div>
+            <p v-else-if="productDetailError" class="error" role="alert">
+              {{ productDetailError }}
+            </p>
+            <p v-else-if="productDetailLoading" class="meta">正在读取商品详情…</p>
           </section>
 
           <section
