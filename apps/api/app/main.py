@@ -41,14 +41,15 @@ from __future__ import annotations
 import hashlib
 import json
 import logging
-from typing import Any
+import time
+from typing import Any, Iterator
 
 from fastapi import FastAPI, Request, Response
 from fastapi.exceptions import RequestValidationError
-from fastapi.responses import JSONResponse
+from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from . import assets, extractions, model_modes, products, suppliers, workspace
+from . import assets, extractions, model_modes, products, suppliers, tasks, workspace
 from .db import check_database
 from .login_throttle import login_throttle
 from .security import (
@@ -135,6 +136,35 @@ PRODUCT_NOT_FOUND_ERROR = {
 
 EXTRACTIONS_PATH = "/api/v1/extractions"
 EXTRACTION_CREATE_NAMESPACE = "extractions:create"
+
+TASKS_PATH = "/api/v1/tasks"
+TASK_CREATE_NAMESPACE = "product-tasks:create"
+TASK_RETRY_NAMESPACE = "tasks:retry"
+TASK_CANCEL_NAMESPACE = "tasks:cancel"
+IDEMPOTENCY_CONFLICT_CODE = "IDEMPOTENCY_CONFLICT"
+STALE_REVISION_CODE = "STALE_REVISION"
+PRODUCT_ARCHIVED_CODE = "PRODUCT_ARCHIVED"
+TASK_REVISION_CONFLICT_CODE = "TASK_REVISION_CONFLICT"
+TASK_PRODUCT_NOT_FOUND_ERROR = {
+    "code": "PRODUCT_NOT_FOUND",
+    "message": "指定的商品不存在",
+}
+TASK_NOT_FOUND_ERROR = {"code": "TASK_NOT_FOUND", "message": "指定的任务不存在"}
+TASK_NOT_RETRYABLE_ERROR = {
+    "code": "TASK_NOT_RETRYABLE",
+    "message": "当前任务不可重试",
+}
+TASK_NOT_CANCELLABLE_ERROR = {
+    "code": "TASK_NOT_CANCELLABLE",
+    "message": "任务已处于终态，不能取消",
+}
+DEMO_HAS_ACTIVE_TASK_ERROR = {
+    "code": "DEMO_HAS_ACTIVE_TASK",
+    "message": "演示实例存在进行中任务，暂不能重置",
+}
+# 事件流最多保持的秒数：终态立即返回并关闭，非终态有界等待后关闭，由客户端重连。
+TASK_EVENTS_MAX_SECONDS = 5.0
+TASK_EVENTS_POLL_SECONDS = 0.5
 
 ASSETS_PATH = "/api/v1/assets"
 ASSET_UPLOAD_NAMESPACE = "assets:upload"
@@ -234,6 +264,26 @@ class ExtractionRequest(BaseModel):
     input_digest: str
     template_version: str
     output_contract_version: str
+
+
+class ProductTaskCreateRequest(BaseModel):
+    """提交单款档案检查的请求体；多余字段忽略。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    operation: str
+    expected_revision: int
+    note: str | None = None
+    scope_id: str | None = None
+
+
+class TaskRetryRequest(BaseModel):
+    """重试任务的请求体；expected_revision 为任务当前修订。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expected_revision: int
+    scope_id: str | None = None
 
 
 class SupplierCreateRequest(BaseModel):
@@ -408,6 +458,7 @@ async def _validation_error_handler(
         request.url.path.startswith(SUPPLIERS_PATH)
         or request.url.path.startswith(PRODUCTS_PATH)
         or request.url.path.startswith(EXTRACTIONS_PATH)
+        or request.url.path.startswith(TASKS_PATH)
     ):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(INVALID_REQUEST_ERROR, 400)
@@ -608,7 +659,24 @@ def read_workbench(request: Request, scope_id: str | None = None) -> Response:
     }
     if not todo_items:
         payload["empty_state"] = {"actions": ["import", "demo"]}
+    payload["tasks"] = _task_summary(scope.scope_id)
     return _json(payload, 200)
+
+
+def _task_summary(scope_id: str) -> dict[str, Any]:
+    """当前范围的任务计数；失败计数指向筛选后的任务列表。"""
+    try:
+        counts = tasks.count_by_status(scope_id)
+    except tasks.TaskStoreError:
+        LOGGER.warning("task summary unavailable (scope=%s)", scope_id)
+        counts = {status: 0 for status in tasks.VALID_STATUSES}
+    active = sum(int(counts.get(status, 0)) for status in tasks.ACTIVE_STATUSES)
+    return {
+        "failed": int(counts.get(tasks.FAILED_STATUS, 0)),
+        "active": active,
+        "total": sum(int(value) for value in counts.values()),
+        "failed_url": f"{TASKS_PATH}?scope_id={scope_id}&status={tasks.FAILED_STATUS}",
+    }
 
 
 @app.get("/api/v1/scopes")
@@ -734,6 +802,15 @@ def reset_demo_endpoint(
 
     if payload.scope_id is None:
         return _json(INVALID_REQUEST_ERROR, 400)
+
+    # 演示实例存在进行中任务时拒绝重置：排队、运行与等待人工的任务都不能被清空。
+    try:
+        if tasks.has_active_tasks(demo.scope_id):
+            LOGGER.warning("reset rejected: demo scope has active tasks")
+            return _json(DEMO_HAS_ACTIVE_TASK_ERROR, 409)
+    except tasks.TaskStoreError:
+        LOGGER.error("reset rejected: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
 
     try:
         impact = workspace.reset_scope(demo.scope_id)
@@ -1537,3 +1614,377 @@ def list_extractions_endpoint(
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
 
     return _json({"items": items, "next_cursor": next_cursor}, 200)
+
+
+# --- 单款档案检查任务（任务 20） ---------------------------------------
+
+
+def _task_scope(scope_id: str | None) -> str:
+    """任务请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。"""
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _idempotency_conflict_body() -> dict[str, Any]:
+    return {
+        "code": IDEMPOTENCY_CONFLICT_CODE,
+        "message": "相同 Idempotency-Key 的请求体与首次请求不一致",
+    }
+
+
+def _task_replay(
+    namespace: str, idem_key: str, fingerprint: str
+) -> Response | None:
+    """任务写接口的幂等重放：同键同体返回原结果，同键异体返回冲突。"""
+    try:
+        stored = workspace.load_idempotency(namespace, idem_key)
+    except workspace.WorkspaceStoreError:
+        LOGGER.error("idempotency lookup failed: workspace storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if stored is None:
+        return None
+    if stored.fingerprint != fingerprint:
+        return _json(_idempotency_conflict_body(), 409)
+    return _json(stored.body, stored.status_code)
+
+
+def _task_finish(
+    namespace: str,
+    idem_key: str,
+    fingerprint: str,
+    status_code: int,
+    body: dict[str, Any],
+) -> Response:
+    """保存首次响应摘要并返回；并发同键写入时以先写入的记录为准。"""
+    try:
+        stored = workspace.save_idempotency(
+            namespace, idem_key, fingerprint, status_code, body
+        )
+    except workspace.WorkspaceStoreError:
+        LOGGER.error("idempotency write failed: workspace storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if stored.fingerprint != fingerprint:
+        return _json(_idempotency_conflict_body(), 409)
+    return _json(stored.body, stored.status_code)
+
+
+@app.post(PRODUCTS_PATH + "/{product_id}/tasks")
+def create_product_task_endpoint(
+    product_id: str,
+    payload: ProductTaskCreateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """提交一次档案检查：只入队并返回已受理、任务与追踪标识。
+
+    202 只代表已入队；检查由独立 Worker 进程执行，结果必须从持久化记录读取。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    operation = (payload.operation or "").strip()
+    if operation not in tasks.VALID_OPERATIONS:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    note = payload.note
+    if note is not None and len(note) > tasks.MAX_NOTE_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(scope_id if scope_id is not None else payload.scope_id)
+    namespace = f"{TASK_CREATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+    if product.archive_status == products.ARCHIVED_STATUS:
+        LOGGER.info("task enqueue rejected: product is archived")
+        return _json(
+            {
+                "code": PRODUCT_ARCHIVED_CODE,
+                "message": "商品已归档，不能启动新的处理",
+                "product_id": product_id,
+                "current_revision": product.revision,
+            },
+            422,
+        )
+    if int(product.revision) != int(payload.expected_revision):
+        LOGGER.info("task enqueue rejected: stale product revision")
+        return _json(
+            {
+                "code": STALE_REVISION_CODE,
+                "message": "商品修订已变化，本次请求未入队",
+                "product_id": product_id,
+                "expected_revision": int(payload.expected_revision),
+                "current_revision": product.revision,
+            },
+            409,
+        )
+
+    try:
+        creation = tasks.create_task(
+            scope_value,
+            product_id,
+            operation,
+            int(payload.expected_revision),
+            namespace,
+            idem_key,
+            fingerprint,
+            note,
+        )
+    except tasks.IdempotencyConflictError:
+        LOGGER.info("task enqueue rejected: idempotency conflict")
+        return _json(_idempotency_conflict_body(), 409)
+    except tasks.TaskStoreError:
+        LOGGER.error("task enqueue failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info("task enqueued (scope=%s, product=%s)", scope_value, product_id)
+    return _json(creation.body, creation.status_code)
+
+
+@app.get(TASKS_PATH)
+def list_tasks_endpoint(
+    request: Request,
+    scope_id: str | None = None,
+    status: str | None = None,
+    product_id: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围、状态与商品分页查询任务；只包含请求范围内的任务。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = tasks.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > tasks.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    status_value = (status or "").strip().upper()
+    if status_value and status_value not in tasks.VALID_STATUSES:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _task_scope(scope_id)
+
+    try:
+        items, next_cursor = tasks.list_tasks(
+            scope_value, status_value or None, product_id, cursor, limit_value
+        )
+    except tasks.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except tasks.TaskStoreError:
+        LOGGER.error("task listing failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {"items": [item.to_payload() for item in items], "next_cursor": next_cursor},
+        200,
+    )
+
+
+@app.get(TASKS_PATH + "/{task_id}")
+def read_task_endpoint(
+    task_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取任务；不属于请求范围或不存在时返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _task_scope(scope_id)
+
+    try:
+        record = tasks.get_task(scope_value, task_id)
+    except tasks.TaskStoreError:
+        LOGGER.error("task lookup failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(TASK_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+def _sse_frame(event: dict[str, Any]) -> bytes:
+    """把一条事件编码为 SSE 帧；只带最小载荷。"""
+    data = json.dumps(event, ensure_ascii=False, sort_keys=True)
+    frame = f"id: {event['id']}\nevent: {event['type']}\ndata: {data}\n\n"
+    return frame.encode("utf-8")
+
+
+@app.get(TASKS_PATH + "/{task_id}/events")
+def read_task_events_endpoint(
+    task_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """任务事件流：终态立即返回全部历史并关闭连接，非终态有界等待后关闭。
+
+    带 Last-Event-ID 重连时只补发该标识之后的事件，不重复发送，也不产生新的执行尝试。
+    """
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _task_scope(scope_id)
+
+    try:
+        record = tasks.get_task(scope_value, task_id)
+    except tasks.TaskStoreError:
+        LOGGER.error("task lookup failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(TASK_NOT_FOUND_ERROR, 404)
+
+    last_event_id = (request.headers.get("Last-Event-ID") or "").strip()
+    after_id: int | None = None
+    if last_event_id.isdigit():
+        after_id = int(last_event_id)
+
+    def _stream() -> Iterator[bytes]:
+        last_sent = after_id
+        deadline = time.monotonic() + TASK_EVENTS_MAX_SECONDS
+        while True:
+            try:
+                events = tasks.list_events(task_id, last_sent)
+            except tasks.TaskStoreError:
+                return
+            for event in events:
+                last_sent = int(event["id"])
+                yield _sse_frame(event)
+            try:
+                current = tasks.get_task(scope_value, task_id)
+            except tasks.TaskStoreError:
+                return
+            if current is None or current.status in tasks.TERMINAL_STATUSES:
+                return
+            if time.monotonic() >= deadline:
+                return
+            time.sleep(TASK_EVENTS_POLL_SECONDS)
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
+
+
+@app.post(TASKS_PATH + "/{task_id}/retry")
+def retry_task_endpoint(
+    task_id: str,
+    payload: TaskRetryRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """只重试可重试的失败任务；其他状态一律拒绝且不写入任何修改。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(scope_id if scope_id is not None else payload.scope_id)
+    namespace = f"{TASK_RETRY_NAMESPACE}:{scope_value}:{task_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        record = tasks.retry_task(
+            scope_value, task_id, int(payload.expected_revision)
+        )
+    except tasks.TaskNotRetryableError as exc:
+        LOGGER.info("task retry rejected: task is not retryable")
+        return _json(
+            {**TASK_NOT_RETRYABLE_ERROR, "status": exc.current.status}, 409
+        )
+    except tasks.TaskRevisionConflictError as exc:
+        LOGGER.info("task retry rejected: stale task revision")
+        return _json(
+            {
+                "code": TASK_REVISION_CONFLICT_CODE,
+                "message": "任务修订已变化，本次重试未执行",
+                "current_revision": exc.current.revision,
+            },
+            409,
+        )
+    except tasks.TaskStoreError:
+        LOGGER.error("task retry failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(TASK_NOT_FOUND_ERROR, 404)
+
+    LOGGER.info("task retry accepted (task=%s)", task_id)
+    return _task_finish(namespace, idem_key, fingerprint, 200, record.to_payload())
+
+
+@app.post(TASKS_PATH + "/{task_id}/cancel")
+def cancel_task_endpoint(
+    task_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """取消未终结的任务；已处于终态的任务返回 409 且不写入任何修改。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(scope_id)
+    namespace = f"{TASK_CANCEL_NAMESPACE}:{scope_value}:{task_id}"
+    fingerprint = _fingerprint(
+        namespace, {"task_id": task_id, "scope_id": scope_value}
+    )
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        record = tasks.cancel_task(scope_value, task_id)
+    except tasks.TaskNotCancellableError as exc:
+        LOGGER.info("task cancel rejected: task already terminal")
+        return _json(
+            {**TASK_NOT_CANCELLABLE_ERROR, "status": exc.current.status}, 409
+        )
+    except tasks.TaskStoreError:
+        LOGGER.error("task cancel failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(TASK_NOT_FOUND_ERROR, 404)
+
+    LOGGER.info("task cancelled (task=%s)", task_id)
+    return _task_finish(namespace, idem_key, fingerprint, 200, record.to_payload())

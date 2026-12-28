@@ -1,4 +1,6 @@
 # ListAI 本地栈：db（pgvector）、api、web 三个服务。
+# 只有 api 一个服务构建自 apps/api；任务 20 的 Worker 由 api 容器内的独立子进程
+# （python -m app.worker，由 app.serve 拉起）执行，不在入队请求内同步完成。
 # 宿主端口只发布到 127.0.0.1；容器内服务监听 0.0.0.0。
 # 端到端测试在此文件之上叠加 tests/compose.test.yaml：撤销宿主端口发布并把默认网络设为 internal。
 # 不使用特权模式、宿主网络、宿主 IPC/PID、额外能力、设备映射或项目外挂载。
@@ -38,6 +40,8 @@ services:
       LISTAI_ADMIN_PASSWORD_SALT: "${LISTAI_ADMIN_PASSWORD_SALT:-}"
       LISTAI_ADMIN_PASSWORD_HASH: "${LISTAI_ADMIN_PASSWORD_HASH:-}"
       LISTAI_ALLOWED_ORIGIN: "${LISTAI_ALLOWED_ORIGIN:-http://127.0.0.1:5173,http://localhost:5173}"
+      # 容器内独立 Worker 子进程的执行者标识；LISTAI_WORKER_ENABLED=0 时不拉起子进程
+      LISTAI_WORKER_ID: "${LISTAI_WORKER_ID:-worker-compose}"
     depends_on:
       - db
     volumes:
