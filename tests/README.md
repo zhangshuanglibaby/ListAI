@@ -152,3 +152,37 @@ uv run pytest tests/test_supplier_stack.py -v
 ```bash
 uv run pytest tests -v
 ```
+
+## 11. 商品契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_product_contract.py -v
+```
+
+用内存替身替换会话、工作台与商品存储，逐条断言任务 05 的接口契约：
+- `POST /api/v1/products` 返回 201、服务端生成的非空 `product_id`、`archive_status=DRAFT`（不得为 `READY`）、
+  `revision=1`、范围标识与 UTC ISO 8601 的 `created_at`/`updated_at`；缺少 `Idempotency-Key` 返回 400，
+  缺少 CSRF 或来源不合法返回 403，名称或内部编码为空返回 422；
+- 同名的两款商品身份不同，名称不作为合并依据；按 `internal_code` 精确查询只命中其中一款；
+- 内部编码只在同一范围内唯一：同范围重复返回 409，另一个范围可以独立存在；
+- 同键同体重试返回原结果（同一 `product_id`），同键改体返回 409；
+- 分页按 `created_at` 与 `product_id` 稳定排序并给出 `next_cursor`，翻页不重复也不遗漏，最后一页没有下一页；
+  `limit>100`、非法 `limit`、非法 `archive_status`、非法 `cursor` 返回 422；
+- 归档返回 200、`archive_status=ARCHIVED` 且修订递增；归档后编辑与再次归档返回 409（`code=ARCHIVED_IMMUTABLE`）
+  且不写入任何修改，历史仍可按身份读取；默认列表不含已归档商品，`archive_status=all` 与 `archive_status=ARCHIVED` 仍可定位；
+- 过期修订写入返回 409（`code=REVISION_CONFLICT` 且含 `current_revision`）且不写入任何修改；
+- 读取与写入都限定在请求范围：跨范围读取、编辑与归档返回 404，列表不混入其他范围；
+- 商品路径不会返回 307 重定向：带尾随斜杠的跨范围读取直接返回 404（用 `follow_redirects=False` 断言）。
+
+## 12. 商品端到端测试（需要 Docker 与本地基础镜像）
+
+```bash
+uv run pytest tests/test_product_stack.py -v
+```
+
+使用唯一 Compose 项目名（`listai-product-it-<随机>`）与独立命名卷启动真实 API 与 PostgreSQL，
+执行 `alembic upgrade head` 后在容器内按真实 HTTP 走完：登录 → 创建两款同名商品 → 同键重放与改体冲突 →
+同范围内部编码重复 → 按内部编码精确查询 → 分页边界（`limit=1` 两页）→ 改名 → 过期写入被拒 →
+归档并再次读取 → 归档后编辑被拒 → 范围隔离（含带尾随斜杠的跨范围读取在不跟随重定向时返回 404），结束后 `down -v` 清理。
+断言 `products` 表存在、API 日志不含密码与密码散列。

@@ -21,6 +21,13 @@
 - GET    /api/v1/suppliers/{supplier_id}：按身份读取，已停用的仍可读取；
 - PATCH  /api/v1/suppliers/{supplier_id}：按 expected_revision 条件更新或停用。
 
+任务 05 的商品接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/products：创建商品草稿（必须带 Idempotency-Key，内部编码在范围内唯一）；
+- GET    /api/v1/products：按范围、档案状态、内部编码与名称关键字分页查询；
+- GET    /api/v1/products/{product_id}：按身份读取，已归档的仍可读取；
+- PATCH  /api/v1/products/{product_id}：按 expected_revision 条件更新；
+- POST   /api/v1/products/{product_id}/archive：按 expected_revision 条件归档。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -36,7 +43,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from . import suppliers, workspace
+from . import products, suppliers, workspace
 from .db import check_database
 from .login_throttle import login_throttle
 from .security import (
@@ -108,9 +115,18 @@ SUPPLIER_NOT_FOUND_ERROR = {
     "message": "指定的供应商不存在",
 }
 REVISION_CONFLICT_CODE = "REVISION_CONFLICT"
+ARCHIVED_IMMUTABLE_CODE = "ARCHIVED_IMMUTABLE"
+DUPLICATE_INTERNAL_CODE = "DUPLICATE_INTERNAL_CODE"
 
 SUPPLIERS_PATH = "/api/v1/suppliers"
 SUPPLIER_CREATE_NAMESPACE = "suppliers:create"
+
+PRODUCTS_PATH = "/api/v1/products"
+PRODUCT_CREATE_NAMESPACE = "products:create"
+PRODUCT_NOT_FOUND_ERROR = {
+    "code": "product_not_found",
+    "message": "指定的商品不存在",
+}
 
 # 设置页只展示固定的模拟站点、模型模式与规则来源；不收集任何店铺凭据。
 SETTINGS_PAYLOAD: dict[str, Any] = {
@@ -128,7 +144,7 @@ app = FastAPI(
 
 
 class _SupplierPathNormalizer:
-    """去掉供应商路径的尾随斜杠，避免框架用 307 重定向改写请求。
+    """去掉供应商与商品路径的尾随斜杠，避免框架用 307 重定向改写请求。
 
     跨范围读取必须直接得到 404，不能先得到 307 再由客户端跟随重定向；
     路径本身不变，只是不再触发斜杠补全重定向。
@@ -140,14 +156,16 @@ class _SupplierPathNormalizer:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             path = scope.get("path") or ""
-            if (
-                path.startswith(SUPPLIERS_PATH)
-                and len(path) > len(SUPPLIERS_PATH)
-                and path.endswith("/")
-            ):
-                normalized = path.rstrip("/")
-                if normalized:
-                    scope = {**scope, "path": normalized}
+            for prefix in (SUPPLIERS_PATH, PRODUCTS_PATH):
+                if (
+                    path.startswith(prefix)
+                    and len(path) > len(prefix)
+                    and path.endswith("/")
+                ):
+                    normalized = path.rstrip("/")
+                    if normalized:
+                        scope = {**scope, "path": normalized}
+                    break
         await self.app(scope, receive, send)
 
 
@@ -187,6 +205,35 @@ class SupplierCreateRequest(BaseModel):
 
     name: str
     description: str | None = None
+    scope_id: str | None = None
+
+
+class ProductCreateRequest(BaseModel):
+    """创建商品的请求体；名称与内部编码必填，范围可选。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    internal_code: str
+    scope_id: str | None = None
+
+
+class ProductUpdateRequest(BaseModel):
+    """更新商品的请求体；expected_revision 必填，名称按是否出现决定是否修改。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    expected_revision: int
+    scope_id: str | None = None
+
+
+class ProductArchiveRequest(BaseModel):
+    """归档请求体；expected_revision 必填。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expected_revision: int
     scope_id: str | None = None
 
 
@@ -317,9 +364,11 @@ async def _validation_error_handler(
 ) -> Response:
     """请求体不合法时只返回固定错误，不回显任何输入值。
 
-    供应商接口按任务 04 的契约使用 422 表示内容不合法；其余接口保持 400。
+    供应商与商品接口按任务 04、05 的契约使用 422 表示内容不合法；其余接口保持 400。
     """
-    if request.url.path.startswith(SUPPLIERS_PATH):
+    if request.url.path.startswith(SUPPLIERS_PATH) or request.url.path.startswith(
+        PRODUCTS_PATH
+    ):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(INVALID_REQUEST_ERROR, 400)
 
@@ -838,3 +887,273 @@ def update_supplier_endpoint(
         return _json(SUPPLIER_NOT_FOUND_ERROR, 404)
     LOGGER.info("supplier updated (scope=%s)", scope_value)
     return _json(record.to_payload(), 200)
+
+
+# --- 商品（任务 05） ----------------------------------------------------
+
+
+def _product_scope(scope_id: str | None) -> str:
+    """商品请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。
+
+    商品记录自带 scope_id，读取与写入都按请求范围过滤：不在该范围内的商品
+    一律查不到（404）。范围是否已在导航中登记不影响商品接口，隔离靠按范围
+    过滤保证，避免跨范围场景退化成创建失败。
+    """
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _product_conflict_body(
+    product_id: str, expected_revision: int, exc: products.RevisionConflictError
+) -> dict[str, Any]:
+    """过期修订的冲突响应：展示服务端最新修订与最新对象，本次修改未写入。"""
+    return {
+        "code": REVISION_CONFLICT_CODE,
+        "message": "商品已被其他修改更新，本次修改未写入",
+        "product_id": product_id,
+        "expected_revision": expected_revision,
+        "current_revision": exc.current_revision,
+        "current": exc.current.to_payload(),
+    }
+
+
+def _archived_body(product_id: str, exc: products.ArchivedImmutableError) -> dict[str, Any]:
+    """已归档商品的拒绝响应：停止新处理，历史仍可读取。"""
+    return {
+        "code": ARCHIVED_IMMUTABLE_CODE,
+        "message": "商品已归档，停止新处理",
+        "product_id": product_id,
+        "current_revision": exc.current_revision,
+        "current": exc.current.to_payload(),
+    }
+
+
+@app.post(PRODUCTS_PATH)
+def create_product_endpoint(payload: ProductCreateRequest, request: Request) -> Response:
+    """创建商品草稿；身份由服务端生成，名称不要求唯一，内部编码在范围内唯一。
+
+    新建商品的档案状态固定为 DRAFT：尚未核实的商品不显示为就绪。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    fingerprint = _fingerprint(PRODUCT_CREATE_NAMESPACE, payload.model_dump())
+    replay = _replay_idempotent(PRODUCT_CREATE_NAMESPACE, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    name = payload.name.strip()
+    internal_code = payload.internal_code.strip()
+    if not name or len(name) > products.MAX_NAME_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if not internal_code or len(internal_code) > products.MAX_INTERNAL_CODE_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _product_scope(payload.scope_id)
+
+    try:
+        record = products.create_product(scope_value, name, internal_code)
+    except products.DuplicateInternalCodeError:
+        LOGGER.info("product creation rejected: duplicate internal code")
+        return _json(
+            {
+                "code": DUPLICATE_INTERNAL_CODE,
+                "message": "同一范围内已存在相同内部编码的商品",
+                "internal_code": internal_code,
+                "scope_id": scope_value,
+            },
+            409,
+        )
+    except products.ProductStoreError:
+        LOGGER.error("product creation failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info("product created (scope=%s)", scope_value)
+    return _finish_idempotent(
+        PRODUCT_CREATE_NAMESPACE, idem_key, fingerprint, 201, record.to_payload()
+    )
+
+
+@app.get(PRODUCTS_PATH)
+def list_products_endpoint(
+    request: Request,
+    scope_id: str | None = None,
+    archive_status: str | None = None,
+    internal_code: str | None = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围、档案状态、内部编码与名称关键字分页查询商品。
+
+    省略 archive_status 时返回除已归档以外的全部；结果按 created_at 与
+    product_id 稳定排序，翻页不重复也不遗漏。
+    """
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = products.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > products.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    status_value = (archive_status or "").strip().upper()
+    if status_value and status_value != products.STATUS_ALL.upper():
+        if status_value not in products.VALID_STATUSES:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _product_scope(scope_id)
+
+    try:
+        items, next_cursor = products.list_products(
+            scope_value,
+            status_value or None,
+            internal_code,
+            q,
+            cursor,
+            limit_value,
+        )
+    except products.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except products.ProductStoreError:
+        LOGGER.error("product listing failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {
+            "items": [item.to_payload() for item in items],
+            "next_cursor": next_cursor,
+        },
+        200,
+    )
+
+
+@app.get(PRODUCTS_PATH + "/{product_id}")
+def read_product_endpoint(
+    product_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取商品；已归档的仍可读取，不属于请求范围返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _product_scope(scope_id)
+
+    try:
+        record = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(PRODUCT_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+@app.patch(PRODUCTS_PATH + "/{product_id}")
+def update_product_endpoint(
+    product_id: str,
+    payload: ProductUpdateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按期望修订改名；修订不一致或商品已归档时不写入任何修改。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    changes: dict[str, Any] = {}
+    if "name" in payload.model_fields_set:
+        name = (payload.name or "").strip()
+        if not name or len(name) > products.MAX_NAME_LENGTH:
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+        changes["name"] = name
+
+    scope_value = _product_scope(scope_id if scope_id is not None else payload.scope_id)
+
+    try:
+        record = products.update_product(
+            scope_value, product_id, payload.expected_revision, changes
+        )
+    except products.RevisionConflictError as exc:
+        LOGGER.info("product update rejected: revision conflict")
+        return _json(
+            _product_conflict_body(product_id, payload.expected_revision, exc), 409
+        )
+    except products.ArchivedImmutableError as exc:
+        LOGGER.info("product update rejected: archived product is immutable")
+        return _json(_archived_body(product_id, exc), 409)
+    except products.ProductStoreError:
+        LOGGER.error("product update failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(PRODUCT_NOT_FOUND_ERROR, 404)
+    LOGGER.info("product updated (scope=%s)", scope_value)
+    return _json(record.to_payload(), 200)
+
+
+@app.post(PRODUCTS_PATH + "/{product_id}/archive")
+def archive_product_endpoint(
+    product_id: str,
+    payload: ProductArchiveRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按期望修订归档；归档后停止新处理但保留历史。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    namespace = f"products:archive:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _replay_idempotent(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    scope_value = _product_scope(scope_id if scope_id is not None else payload.scope_id)
+
+    try:
+        record = products.archive_product(
+            scope_value, product_id, payload.expected_revision
+        )
+    except products.RevisionConflictError as exc:
+        LOGGER.info("product archive rejected: revision conflict")
+        return _json(
+            _product_conflict_body(product_id, payload.expected_revision, exc), 409
+        )
+    except products.ArchivedImmutableError as exc:
+        LOGGER.info("product archive rejected: archived product is immutable")
+        return _json(_archived_body(product_id, exc), 409)
+    except products.ProductStoreError:
+        LOGGER.error("product archive failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(PRODUCT_NOT_FOUND_ERROR, 404)
+    LOGGER.info("product archived (scope=%s)", scope_value)
+    return _finish_idempotent(
+        namespace, idem_key, fingerprint, 200, record.to_payload()
+    )
