@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import {
   archiveProduct,
   createDemo,
+  createExtraction,
   createProduct,
   createSupplier,
   fetchHealth,
@@ -18,6 +19,11 @@ import {
   resetDemo,
   updateProduct,
   updateSupplier,
+  type ExtractionFailure,
+  type ExtractionOutcome,
+  type ExtractionSuccess,
+  type ModelCapability,
+  type ModelRole,
   type ModuleItem,
   type Product,
   type ProductConflictPayload,
@@ -71,6 +77,26 @@ const submitting = ref(false)
 const workbench = ref<WorkbenchPayload | null>(null)
 const modules = ref<ModuleItem[]>([])
 const settings = ref<SettingsPayload | null>(null)
+
+// 模型角色与能力状态：只显示配置状态，不展示任何凭据
+const modelRoles = computed<ModelRole[]>(() => settings.value?.model.roles ?? [])
+const modelCapabilities = computed<ModelCapability[]>(
+  () => settings.value?.model.capabilities ?? [],
+)
+
+// 文本提取演示：内置背包描述，结果区分回放、真实调用与未验证能力
+const SAMPLE_EXTRACTION_INPUT = '双肩背包，尼龙材质，容量 20 升，重量 0.9 千克，颜色 黑色。'
+const extractionBusy = ref(false)
+const extractionError = ref('')
+const extractionOutcome = ref<ExtractionOutcome | null>(null)
+const extractionSuccess = computed<ExtractionSuccess | null>(() => {
+  const outcome = extractionOutcome.value
+  return outcome && outcome.ok ? outcome.data : null
+})
+const extractionFailure = computed<ExtractionFailure | null>(() => {
+  const outcome = extractionOutcome.value
+  return outcome && !outcome.ok ? outcome : null
+})
 const scopes = ref<ScopeItem[]>([])
 const snapshotLoading = ref(false)
 const snapshotError = ref('')
@@ -215,12 +241,56 @@ function clearProtected() {
   clearSupplierState()
   clearProductState()
   clearAssetState()
+  extractionOutcome.value = null
+  extractionError.value = ''
   productScopeId.value = ''
 }
 
 async function loadSettings() {
   const result = await fetchSettings()
   settings.value = result.ok ? result.data : null
+}
+
+async function sha256Hex(text: string): Promise<string> {
+  const source = globalThis.crypto
+  if (!source || !source.subtle) {
+    throw new Error('digest unavailable')
+  }
+  const digest = await source.subtle.digest('SHA-256', new TextEncoder().encode(text))
+  return Array.from(new Uint8Array(digest))
+    .map((byte) => byte.toString(16).padStart(2, '0'))
+    .join('')
+}
+
+async function runSampleExtraction() {
+  if (extractionBusy.value) return
+  const token = session.value?.csrf_token ?? ''
+  if (!token) {
+    extractionError.value = '会话已失效，请重新登录。'
+    return
+  }
+  extractionBusy.value = true
+  extractionError.value = ''
+  extractionOutcome.value = null
+  try {
+    const digest = await sha256Hex(SAMPLE_EXTRACTION_INPUT)
+    extractionOutcome.value = await createExtraction(
+      {
+        capability: 'text_extraction',
+        mode: 'replay',
+        sample_id: 'devflow-sample-1',
+        input: SAMPLE_EXTRACTION_INPUT,
+        input_digest: digest,
+        template_version: 'text-extraction-v1',
+        output_contract_version: 'extraction-v1',
+      },
+      token,
+    )
+  } catch {
+    extractionError.value = '无法计算输入摘要，未发起提取。'
+  } finally {
+    extractionBusy.value = false
+  }
 }
 
 async function refreshScopes() {
@@ -1115,6 +1185,77 @@ onMounted(() => {
                 <dd data-testid="rules-source">{{ settings?.rules_source ?? '—' }}</dd>
               </div>
             </dl>
+
+            <h3>模型角色与可用状态</h3>
+            <p class="meta">
+              只显示配置状态：候选接入点不代表已配置或已实测；回放不会把能力标记为已验证。
+            </p>
+            <table class="model-roles" data-testid="model-roles">
+              <thead>
+                <tr>
+                  <th>角色</th>
+                  <th>候选接入点</th>
+                  <th>实际接入点</th>
+                  <th>已配置</th>
+                  <th>已实测</th>
+                </tr>
+              </thead>
+              <tbody>
+                <tr v-for="role in modelRoles" :key="role.purpose">
+                  <td>{{ role.display_name }}</td>
+                  <td>{{ role.candidate_endpoint }}</td>
+                  <td>{{ role.endpoint || '—' }}</td>
+                  <td>{{ role.configured ? '是' : '否' }}</td>
+                  <td>{{ role.verified ? '是' : '否' }}</td>
+                </tr>
+              </tbody>
+            </table>
+            <ul class="model-capabilities" data-testid="model-capabilities">
+              <li v-for="item in modelCapabilities" :key="item.capability">
+                {{ item.display_name ?? item.capability }}：{{ item.verified ? '已实测' : '未验证' }}
+              </li>
+            </ul>
+
+            <h3>文本提取</h3>
+            <p class="meta">
+              使用内置背包描述执行一次最小结构化提取；回放不联网，真实调用需要服务端授权。
+            </p>
+            <button
+              type="button"
+              data-testid="run-sample-extraction"
+              :disabled="extractionBusy"
+              @click="runSampleExtraction"
+            >
+              {{ extractionBusy ? '正在提取…' : '用内置样本执行提取' }}
+            </button>
+            <p
+              v-if="extractionError"
+              class="error"
+              role="alert"
+              data-testid="extraction-error"
+            >
+              {{ extractionError }}
+            </p>
+            <div v-if="extractionSuccess" data-testid="extraction-result">
+              <p>
+                来源：{{ extractionSuccess.mode === 'live' ? '真实调用' : '回放' }}；模型：{{
+                  extractionSuccess.model
+                }}；结束原因：{{ extractionSuccess.finish_reason }}；耗时：{{
+                  extractionSuccess.duration_ms
+                }} 毫秒
+              </p>
+              <ul>
+                <li v-for="item in extractionSuccess.result.items" :key="item.name">
+                  {{ item.name }}：{{ item.value === null ? '—' : String(item.value) }}
+                </li>
+              </ul>
+            </div>
+            <div v-else-if="extractionFailure" data-testid="extraction-refused">
+              <p>未产生任何结果：{{ extractionFailure.message }}（{{ extractionFailure.code }}）</p>
+              <p v-if="extractionFailure.options.length">
+                可选操作：{{ extractionFailure.options.join('、') }}
+              </p>
+            </div>
             <p class="meta">
               本页只显示固定的模拟美国站，不收集店铺域名、令牌或任何绑定凭据，也不提供店铺连接入口。
             </p>

@@ -143,9 +143,28 @@ export interface WorkbenchPayload {
   empty_state?: { actions: string[] }
 }
 
+export interface ModelRole {
+  purpose: string
+  display_name: string
+  candidate_endpoint: string
+  endpoint: string
+  configured: boolean
+  verified: boolean
+}
+
+export interface ModelCapability {
+  capability: string
+  display_name?: string
+  verified: boolean
+}
+
 export interface SettingsPayload {
   store: { mode: string; market: string; language: string; currency: string }
-  model: { mode: string }
+  model: {
+    mode: string
+    roles?: ModelRole[]
+    capabilities?: ModelCapability[]
+  }
   rules_source: string
 }
 
@@ -573,6 +592,117 @@ export async function fetchAsset(
 ): Promise<ApiResult<Asset>> {
   const query = buildQuery({ scope_id: scopeId ?? null })
   return getJson<Asset>(`/api/v1/assets/${encodeURIComponent(assetId)}${query}`)
+}
+
+
+export interface ExtractionItem {
+  name: string
+  value: string | number | boolean | null
+}
+
+export interface ExtractionSuccess {
+  request_id: string
+  trace_id: string
+  mode: string
+  model: string
+  status: string
+  finish_reason: string
+  duration_ms: number
+  usage: Record<string, unknown>
+  result: { items: ExtractionItem[] }
+}
+
+export interface ExtractionFailure {
+  status: number
+  code: string
+  message: string
+  options: string[]
+  retryable: boolean
+}
+
+export type ExtractionOutcome =
+  | { ok: true; data: ExtractionSuccess }
+  | ({ ok: false } & ExtractionFailure)
+
+export interface ExtractionRequestBody {
+  capability: string
+  mode: string
+  sample_id: string
+  input: string
+  input_digest: string
+  template_version: string
+  output_contract_version: string
+}
+
+export interface ExtractionCallRecord {
+  request_id: string
+  trace_id: string
+  mode: string
+  model: string
+  template_digest: string
+  duration_ms: number
+  finish_reason: string
+  usage: Record<string, unknown>
+  status: string
+  created_at?: string | null
+}
+
+export interface ExtractionListPayload {
+  items: ExtractionCallRecord[]
+  next_cursor: string | null
+}
+
+export async function createExtraction(
+  body: ExtractionRequestBody,
+  csrfToken: string,
+): Promise<ExtractionOutcome> {
+  try {
+    const response = await fetch('/api/v1/extractions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as ExtractionSuccess }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '提取失败，请重试。',
+      options: Array.isArray(payload?.options) ? (payload.options as string[]) : [],
+      retryable: payload?.retryable === true,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      options: [],
+      retryable: false,
+    }
+  }
+}
+
+export async function fetchExtractions(): Promise<ApiResult<ExtractionListPayload>> {
+  return getJson<ExtractionListPayload>('/api/v1/extractions')
 }
 
 export async function fetchAssetContent(

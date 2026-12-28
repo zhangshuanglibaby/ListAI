@@ -217,3 +217,34 @@ uv run pytest tests/test_asset_contract.py -v
 
 注意：本测试不覆盖数据库迁移与真实 PostgreSQL 写入；`assets` 与 `asset_cleanup_tasks`
 表由 `apps/api/migrations/versions/0006_assets.py` 创建。
+
+## 14. 模型模式与文本提取契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_model_modes_contract.py -v
+```
+
+用内存替身替换会话、工作台幂等记录与调用记录存储，用 SDK 替身替换官方方舟客户端，
+逐条断言任务 14 的接口契约（全程不发起任何真实或付费调用）：
+
+- `GET /api/v1/settings` 的 `model` 含 `mode`、恰好 4 项 `roles`（`text_extraction`、`assistant_review`、
+  `embedding`、`rerank`，每项含非空 `display_name`、非空 `candidate_endpoint`、`endpoint`、`configured`、`verified`）
+  与恰好 6 项 `capabilities`（`table_header_mapping`、`text_extraction`、`image_understanding`、`conflict_analysis`、
+  `listing_generation`、`semantic_review`）；未实测能力一律 `verified=false`，响应体不含任何凭据类字段名；
+- 回放命中：内置样本 `devflow-sample-1` + `text-extraction-v1` + `extraction-v1` 返回 200，
+  `mode=replay`、`status=succeeded`、`finish_reason=stop`、`usage.cost_estimate=null`，
+  `result.items` 非空且每项只含 `name` 与 `value`；
+- 回放未命中（换样本或换模板版本）返回 409、`code=REPLAY_MISS`、`options` 同时含
+  `reselect_sample` 与 `stop`，不返回任何 `result`，也不联网；
+- `input_digest` 与 `input` 不一致返回 422、`code=INPUT_DIGEST_MISMATCH`；缺少 `Idempotency-Key` 返回 400；
+- 缺授权（未配置凭据、缺少授权范围或缺少授权次数）返回 403、`code=LIVE_NOT_AUTHORIZED`，且不创建客户端；
+- 限流：最多 3 次尝试后返回 503、`code=MODEL_RATE_LIMITED`、`retryable=true`，无 `result`；
+  授权次数为 2 时只发出 2 次调用，重试不超出授权次数；
+- 超时结果未知：记录 `status=unknown`，不当作成功；
+- 输出截断（`finish_reason` 不是 `stop`）返回 502、`code=OUTPUT_TRUNCATED`，无残缺结果；
+- 结构不合格最多纠正 1 次，仍不合格返回 502、`code=OUTPUT_INVALID`；纠正成功后返回 200；
+- 凭据错误立即停止自动重试，返回 502、`code=MODEL_CREDENTIAL_INVALID`、`retryable=false`；
+- 转发请求只含 `model`、`messages`、`stream=false`，提示词不含密钥、Cookie 或磁盘路径；
+- `GET /api/v1/extractions` 每条记录含 `request_id`、`trace_id`、`mode`、`model`、`template_digest`、
+  `duration_ms`、`finish_reason`、`usage`、`status`，不含输入全文、口令或密钥。

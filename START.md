@@ -292,3 +292,65 @@ docker compose exec api sh -lc 'cd /app && alembic upgrade head'
 # 不需要 Docker 的契约测试
 uv run pytest tests/test_asset_contract.py -v
 ```
+
+## 13. 模型模式与文本提取（任务 14）
+
+在系统设置查看模型角色与可用状态，用一段内置背包描述执行最小结构化提取；
+界面只显示配置状态，提取结果区分回放、真实调用与未验证能力。
+
+### 13.1 接口契约
+
+除登录与 `/api/v1/health` 外，以下接口都要求同源 admin 会话；写请求必须携带 `Origin`、
+`X-CSRF-Token` 与 `Idempotency-Key`。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `GET /api/v1/settings` | `model` 含 `mode`（未配置凭据时为 `replay`）、恰好 4 项 `roles`（`purpose` 依次为 `text_extraction`、`assistant_review`、`embedding`、`rerank`；每项含 `display_name`、`candidate_endpoint`、`endpoint`、`configured`、`verified`）与恰好 6 项 `capabilities`（`table_header_mapping`、`text_extraction`、`image_understanding`、`conflict_analysis`、`listing_generation`、`semantic_review`；未实测为 `false`）；响应体任何层级都不含密钥、口令或带凭据的链接 |
+| `POST /api/v1/extractions` | 请求体 `{capability, mode, sample_id, input, input_digest, template_version, output_contract_version}`；`input_digest` 与 `input` 不一致返回 422（`code=INPUT_DIGEST_MISMATCH`）；成功返回 200，包含 `request_id`、`trace_id`、`mode`、`model`、`status=succeeded`、`finish_reason=stop`、`duration_ms`、`usage`（回放时 `cost_estimate` 为 null）与 `result.items` |
+| 回放 | 按能力、样本、输入摘要、模板版本与输出契约版本匹配内置夹具；未命中返回 409（`code=REPLAY_MISS`，`options` 同时含 `reselect_sample` 与 `stop`），不返回 `result`、不联网、不读取评测答案。内置夹具：`sample_id=devflow-sample-1`、`template_version=text-extraction-v1`、`output_contract_version=extraction-v1` |
+| 实时 | 仅在服务端已配置凭据且本次任务有明确数据范围与费用预算授权时才发送；缺项返回 403（`code=LIVE_NOT_AUTHORIZED`），不联网、不改用其他服务商。通过官方火山方舟 SDK 适配 Doubao-Seed-2.2-Turbo，只发送模型、模板版本、输出契约版本与输入文本，不使用流式输出；SDK 不可用时不退回标准库 HTTP |
+| `GET /api/v1/extractions` | `{"items": [...], "next_cursor": <字符串或 null>}`；每条记录含 `request_id`、`trace_id`、`mode`、`model`、`template_digest`、`duration_ms`、`finish_reason`、`usage`、`status`，不含输入全文、口令、密钥或完整报价 |
+
+- 临时故障（429、超时、临时网络故障）最多额外重试 2 次（共 3 次尝试），指数退避加抖动并遵守 `Retry-After`；
+  全部失败返回 503（`code=MODEL_RATE_LIMITED`，`retryable=true`），不返回任何 `result`；
+- 授权范围与授权次数在每次尝试前复查，重试不得超出授权次数；
+- 输出被截断返回 502（`code=OUTPUT_TRUNCATED`）；结构或 Schema 不合格返回 502（`code=OUTPUT_INVALID`），
+  格式纠正最多 1 次；两者都不返回残缺结果；
+- 凭据错误或能力不支持立即停止自动重试，返回 502（`code=MODEL_CREDENTIAL_INVALID`，`retryable=false`）；
+- 超时结果未知单独标记（记录 `status=unknown`），不当作成功；只有完整且校验通过的响应才允许保存为候选版本；
+- 日志与记录不含密钥、口令、输入全文或带凭据的完整渲染提示词。
+
+### 13.2 环境变量
+
+| 变量 | 含义 |
+| --- | --- |
+| `LISTAI_ARK_BASE_URL` | 服务商地址（同时作为实际接入点回显，已去除凭据） |
+| `LISTAI_ARK_API_KEY` | 服务端密钥，只在服务端注入，不回显、不记录 |
+| `LISTAI_ARK_MODEL` | 模型标识，缺省为 `doubao-seed-2.2-turbo` |
+| `LISTAI_MODEL_LIVE_SCOPE` | 授权数据范围 |
+| `LISTAI_MODEL_LIVE_BUDGET_CALLS` | 授权调用次数（整数） |
+
+SDK 依赖口径：PyPI 发行包名是 `volcengine-ark-runtime`（已写入 `apps/api/requirements.txt` 与 `pyproject.toml`），
+导入模块名是 `volcenginesdkarkruntime`；镜像内必须能 `from volcenginesdkarkruntime import Ark`。
+
+### 13.3 迁移
+
+`model_call_records` 表由 `apps/api/migrations/versions/0007_model_call_records.py` 创建；
+应用在表缺失时按需补建同样的表。
+
+```bash
+docker compose exec api sh -lc 'cd /app && alembic upgrade head'
+```
+
+### 13.4 页面行为
+
+设置页显示模型角色（候选接入点、实际接入点、是否已配置、是否已实测）与能力状态；
+“用内置样本执行提取”按回放模式发起一次最小结构化提取，结果区分回放与真实调用，
+未产生结果时显示错误码与可选操作（换样或停止）。
+
+### 13.5 模型模式测试
+
+```bash
+# 不需要 Docker 的契约测试（使用 SDK 替身，不发起任何真实或付费调用）
+uv run pytest tests/test_model_modes_contract.py -v
+```
