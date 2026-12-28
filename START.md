@@ -243,3 +243,52 @@ uv run pytest tests/test_workbench_contract.py -v
 # 需要 Docker 的端到端测试（隔离 Compose 项目，注入测试凭据）
 uv run pytest tests/test_workbench_stack.py -v
 ```
+
+## 12. 本地资料暂存与受控预览（任务 09）
+
+通过本地文件选择器暂存 XLSX、中文文本与图片，按服务端身份预览或下载；其他范围不能读取。
+
+### 12.1 接口契约
+
+除登录与 `/api/v1/health` 外，以下接口都要求同源 admin 会话；写请求必须携带 `Origin`、
+`X-CSRF-Token` 与 `Idempotency-Key`。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `POST /api/v1/assets` | `multipart/form-data`：`file`（必填）、`purpose`（`import_source` 或 `test_set`）、`scope_id`（可选，缺省为当前范围）。成功返回 201，包含 `asset_id`、`digest`、`purpose`、`original_filename`、`size_bytes`、`mime_type`、`scope_id`、`status`（上传后为 `staged`） |
+| `GET /api/v1/assets/{asset_id}` | 200 与资料元数据（字段同上传响应）；不属于请求范围返回 404（`code=ASSET_NOT_FOUND`） |
+| `GET /api/v1/assets/{asset_id}/content` | 校验范围后返回 200 与受控内容流：`Content-Type` 等于登记的 `mime_type`，`Content-Disposition` 含 attachment，响应体为原始字节；不返回磁盘路径，也不重定向到外部地址 |
+
+- 格式与上限：只接受 XLSX、纯文本（`text/plain`）与图片（`image/png`、`image/jpeg`），
+  单文件最大 10485760 字节；超限返回 413（`ASSET_TOO_LARGE`），格式不支持、声明类型与实际内容不符
+  （伪造格式）或文本含 `<script` 返回 415（`ASSET_FORMAT_REJECTED`），被拒请求不建档；
+- 身份由服务端生成且不可猜测；原文件名只用于展示，不作为存储路径；同名不同内容得到不同身份与不同摘要；
+  同一范围内内容与用途都相同的资料不重复建档（去重不替代 `Idempotency-Key`）；
+- 相同 `Idempotency-Key` 与相同内容重试返回原结果；相同键但内容不同返回 409；
+- 未登录返回 401；跨范围读取返回 404，指定该资料自己的 `scope_id` 后才返回 200；
+  任何含路径分隔符或 `..` 的标识一律 404；
+- 不执行表格公式、宏或外链：只做结构探测，不解压任何部件到磁盘；
+- 暂存与清理：演示实例重置只清理该范围内未被引用的暂存文件；`purpose=test_set` 的资料视为共享内容，
+  重置后仍可读取且摘要不变；其他范围不受影响；删除失败记录在 `asset_cleanup_tasks` 并计入
+  `impact.assets_cleanup_pending`。
+
+### 12.2 迁移
+
+`assets` 与 `asset_cleanup_tasks` 表由 `apps/api/migrations/versions/0006_assets.py` 创建；
+应用在表缺失时按需补建同样的表。
+
+```bash
+docker compose exec api sh -lc 'cd /app && alembic upgrade head'
+```
+
+### 12.3 页面行为
+
+工作台面板提供“本地资料暂存”：选择本地文件并指定用途后暂存到当前范围；列表只展示原文件名、
+服务端身份与内容摘要，可按身份预览（文本与图片）或下载，不展示磁盘地址或公开链接。
+
+### 12.4 资料测试
+
+```bash
+# 不需要 Docker 的契约测试
+uv run pytest tests/test_asset_contract.py -v
+```

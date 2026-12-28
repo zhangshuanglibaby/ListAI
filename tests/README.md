@@ -186,3 +186,34 @@ uv run pytest tests/test_product_stack.py -v
 同范围内部编码重复 → 按内部编码精确查询 → 分页边界（`limit=1` 两页）→ 改名 → 过期写入被拒 →
 归档并再次读取 → 归档后编辑被拒 → 范围隔离（含带尾随斜杠的跨范围读取在不跟随重定向时返回 404），结束后 `down -v` 清理。
 断言 `products` 表存在、API 日志不含密码与密码散列。
+
+## 13. 本地资料暂存与受控预览契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_asset_contract.py -v
+```
+
+用内存替身替换会话、工作台与资料登记后端，资料内容仍真实写入临时私有目录
+（`LISTAI_PRIVATE_DATA_DIR` 指向 pytest 临时目录），逐条断言任务 09 的接口契约：
+
+- `POST /api/v1/assets` 返回 201，包含服务端生成的非空 `asset_id`、64 位小写十六进制 `digest`、
+  `purpose`、`original_filename`、`size_bytes`、`mime_type`、`scope_id` 与 `status=staged`；
+  响应不含存储键或磁盘地址；
+- 同名不同内容得到不同身份与不同摘要；同一范围内内容与用途都相同的资料不重复建档；
+- 相同 `Idempotency-Key` 与相同内容重试返回原结果，相同键但内容不同返回 409；
+- 超过 10485760 字节返回 413（`code=ASSET_TOO_LARGE`）；声明为文本但内容是 PNG、可执行文件、
+  含 `<script` 的文本返回 415（`code=ASSET_FORMAT_REJECTED`）；被拒请求不建档；
+- 缺少 `Idempotency-Key` 返回 400，缺少 CSRF 或来源不合法返回 403，未登录返回 401；
+- `GET /api/v1/assets/{asset_id}` 与 `/content` 按范围过滤：跨范围读取返回 404
+  （`code=ASSET_NOT_FOUND`），指定该资料自己的 `scope_id` 后返回 200；
+  内容流的 `Content-Type` 等于登记的 `mime_type`、`Content-Disposition` 含 attachment、
+  响应体为原始字节，且响应头与响应体都不出现磁盘地址；
+- 含路径分隔符或 `..` 的标识一律 404；未编码的点段会被 httpx 在客户端折叠，
+  该候选只断言被拒绝（404），不断言错误码；存储文件被替换为符号链接时不可读；
+- 演示重置只清理该范围内未被引用且用途不是 `test_set` 的暂存文件；共享内容重置后仍可读取且
+  摘要不变，其他范围不受影响；删除失败登记为待清理并计入 `impact.assets_cleanup_pending`；
+  过期暂存文件清理后共享内容仍在。
+
+注意：本测试不覆盖数据库迁移与真实 PostgreSQL 写入；`assets` 与 `asset_cleanup_tasks`
+表由 `apps/api/migrations/versions/0006_assets.py` 创建。
