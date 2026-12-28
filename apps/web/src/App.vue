@@ -1,11 +1,13 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
+import TaskPanel from './TaskPanel.vue'
 import {
   archiveProduct,
   createDemo,
   createExtraction,
   createProduct,
   createSupplier,
+  enqueueProfileCheck,
   fetchHealth,
   fetchProduct,
   fetchProducts,
@@ -37,6 +39,7 @@ import {
   type Asset,
   type AssetPurpose,
   type Supplier,
+  type TaskEnqueued,
   type WorkbenchPayload,
   uploadAsset,
 } from './api'
@@ -167,6 +170,12 @@ const editProductRevision = ref(0)
 const editProductError = ref('')
 const editProductConflict = ref<ProductConflictPayload | null>(null)
 
+// 商品详情内的档案检查提交：只负责入队，执行与结果由独立 Worker 进程写入
+const productTaskBusy = ref(false)
+const productTaskError = ref('')
+const productTaskMessage = ref('')
+const productTaskAccepted = ref<TaskEnqueued | null>(null)
+
 const ARCHIVE_STATUS_LABEL: Record<string, string> = {
   DRAFT: '草稿（尚未核实）',
   INCOMPLETE: '资料不完整',
@@ -225,9 +234,13 @@ async function refreshSession() {
 // 快照请求序号：只允许最新一次请求写入界面，较慢的旧响应不得覆盖新范围
 let snapshotSeq = 0
 
+// 任务摘要请求序号：只允许最新一次响应写入界面，避免旧计数覆盖新状态
+let taskSummarySeq = 0
+
 function clearProtected() {
   // 使仍在途中的快照请求失效，避免退出或会话失效后旧响应重新填充受保护数据
   snapshotSeq += 1
+  taskSummarySeq += 1
   workbench.value = null
   modules.value = []
   settings.value = null
@@ -316,6 +329,8 @@ function applySnapshot(payload: WorkbenchPayload) {
 async function loadSnapshot(scopeId?: string | null) {
   const requested = (scopeId ?? '').trim()
   const seq = ++snapshotSeq
+  // 快照重取期间丢弃仍在途中的任务摘要响应，避免旧计数写回新快照
+  taskSummarySeq += 1
   snapshotLoading.value = true
   snapshotError.value = ''
   // 切换范围时先清空旧范围快照与提示，避免展示过期范围信息
@@ -432,6 +447,21 @@ function onScopeChange(event: Event) {
 
 function reloadCurrentScope() {
   void loadSnapshot(currentScopeId.value || null)
+}
+
+// 任务动作（提交、重试、取消、状态变化）后只刷新工作台任务摘要：
+// 不清空范围、供应商、商品与资料状态，也不改动当前任务面板的筛选与详情
+async function refreshTaskSummary() {
+  const scopeId = currentScopeId.value || null
+  if (!scopeId) return
+  const seq = ++taskSummarySeq
+  const result = await fetchWorkbench(scopeId)
+  if (seq !== taskSummarySeq) return
+  if (!result.ok) return
+  const current = workbench.value
+  // 范围已切换或快照已清空时丢弃本次摘要，不跨范围写回
+  if (!current || current.scope_id !== result.data.scope_id) return
+  workbench.value = { ...current, tasks: result.data.tasks }
 }
 
 function focusDemoForm() {
@@ -790,6 +820,7 @@ function clearProductState() {
   productDetailError.value = ''
   editProductError.value = ''
   editProductConflict.value = null
+  resetProductTaskState()
 }
 
 function resetProductPaging() {
@@ -926,6 +957,7 @@ async function submitCreateProduct() {
 async function openProductDetail(productId: string) {
   const scopeId = productScopeId.value
   if (!scopeId) return
+  resetProductTaskState()
   productDetailLoading.value = true
   productDetailError.value = ''
   editProductConflict.value = null
@@ -947,6 +979,7 @@ function closeProductDetail() {
   productDetailError.value = ''
   editProductConflict.value = null
   editProductError.value = ''
+  resetProductTaskState()
 }
 
 async function submitUpdateProduct() {
@@ -1016,6 +1049,47 @@ async function archiveProductItem(item: Product) {
     await openProductDetail(item.product_id)
   }
   await reloadCurrentProductPage()
+}
+
+function resetProductTaskState() {
+  productTaskBusy.value = false
+  productTaskError.value = ''
+  productTaskMessage.value = ''
+  productTaskAccepted.value = null
+}
+
+// 从商品详情提交一次档案检查：只入队并返回已受理信息，
+// 执行与结果由独立 Worker 进程写入，刷新或关闭页面不影响执行
+async function submitProfileCheckFromDetail() {
+  const current = session.value
+  const detail = productDetail.value
+  if (!current || !detail || productTaskBusy.value) return
+  productTaskBusy.value = true
+  productTaskError.value = ''
+  productTaskMessage.value = ''
+  productTaskAccepted.value = null
+  const result = await enqueueProfileCheck({
+    productId: detail.product_id,
+    expectedRevision: detail.revision,
+    csrfToken: current.csrf_token,
+    scopeId: detail.scope_id || productScopeId.value || null,
+  })
+  productTaskBusy.value = false
+  if (!result.ok) {
+    productTaskError.value =
+      result.message + ' 下一步：重新打开商品详情读取最新修订后再提交。'
+    return
+  }
+  productTaskAccepted.value = result.data
+  productTaskMessage.value =
+    '已受理：任务 ' +
+    result.data.task_id +
+    '（状态 ' +
+    result.data.status +
+    '，输入修订 ' +
+    result.data.input_revision +
+    '）。'
+  await refreshTaskSummary()
 }
 
 onMounted(() => {
@@ -1629,6 +1703,49 @@ onMounted(() => {
               </p>
               <p class="meta">范围：{{ productDetail.scope_id }}</p>
 
+              <div class="product-task" data-testid="product-task">
+                <h4>档案检查</h4>
+                <p class="meta">
+                  提交后只返回已受理：任务由独立 Worker 进程执行，刷新或关闭页面不影响执行。
+                </p>
+                <p
+                  v-if="productDetail.archive_status === 'ARCHIVED'"
+                  class="meta"
+                  data-testid="product-task-archived-note"
+                >
+                  该商品已归档，不能启动新的档案检查；历史任务仍可读取。
+                </p>
+                <button
+                  v-else
+                  type="button"
+                  :disabled="productTaskBusy"
+                  data-testid="product-task-submit"
+                  @click="submitProfileCheckFromDetail"
+                >
+                  提交档案检查
+                </button>
+                <p v-if="productTaskBusy" class="meta">正在提交档案检查…</p>
+                <p
+                  v-if="productTaskError"
+                  class="error"
+                  role="alert"
+                  data-testid="product-task-error"
+                >
+                  {{ productTaskError }}
+                </p>
+                <p v-if="productTaskMessage" class="meta" data-testid="product-task-message">
+                  {{ productTaskMessage }}
+                </p>
+                <p
+                  v-if="productTaskAccepted"
+                  class="meta"
+                  data-testid="product-task-accepted"
+                >
+                  任务 {{ productTaskAccepted.task_id }} 状态
+                  {{ productTaskAccepted.status }}（排队中，尚未开始）。下一步：可在工作台的任务面板查看排队、运行与结果。
+                </p>
+              </div>
+
               <template v-if="productDetail.archive_status !== 'ARCHIVED'">
                 <label class="field">
                   <span>名称</span>
@@ -1711,6 +1828,14 @@ onMounted(() => {
               {{ currentScope?.name ?? currentScopeId }}
             </h2>
             <p class="meta" data-testid="current-scope-id">范围标识：{{ currentScopeId }}</p>
+
+            <TaskPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :products="productItems"
+              :failed-count="workbench?.tasks?.failed ?? 0"
+              @tasks-changed="refreshTaskSummary"
+            />
 
             <h3>待办</h3>
             <p data-testid="todo-total">待办数：{{ todoTotal }}</p>

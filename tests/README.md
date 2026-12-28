@@ -248,3 +248,24 @@ uv run pytest tests/test_model_modes_contract.py -v
 - 转发请求只含 `model`、`messages`、`stream=false`，提示词不含密钥、Cookie 或磁盘路径；
 - `GET /api/v1/extractions` 每条记录含 `request_id`、`trace_id`、`mode`、`model`、`template_digest`、
   `duration_ms`、`finish_reason`、`usage`、`status`，不含输入全文、口令或密钥。
+
+## 15. 单款档案检查任务契约测试（不需要 Docker）
+
+    uv sync
+    uv run pytest tests/test_task_contract.py -v
+
+用内存替身替换会话、工作台、商品与任务存储，逐条断言任务 20 的接口契约：
+
+- POST /api/v1/products/{product_id}/tasks 返回 202 与 status=PENDING、非空 task_id 与 trace_id、operation、product_id、input_revision、task_url 与 events_url；缺少 Idempotency-Key 返回 400，缺少 CSRF 或来源不合法返回 403，未登录返回 401；
+- 同键同体重试返回同一 task_id 且不产生第二个任务；同键改体返回 409（code=IDEMPOTENCY_CONFLICT）；
+- expected_revision 与商品当前修订不一致返回 409（code=STALE_REVISION）且不入队；商品已归档返回 422（code=PRODUCT_ARCHIVED）；商品不存在或不属于当前范围返回 404（code=PRODUCT_NOT_FOUND）；
+- GET /api/v1/tasks 只返回请求范围内的任务，支持 status 与 product_id 过滤；limit 超过 100、非法 limit、非法 status 与非法 cursor 返回 422；
+- GET /api/v1/tasks/{task_id} 返回 attempt（从 1 开始）、max_attempts（3）、input_revision、execution_generation（从 1 开始）、retryable、failure_category、lease_until、created_at 与 updated_at；跨范围读取返回 404（code=TASK_NOT_FOUND）；
+- GET /api/v1/tasks/{task_id}/events 返回 text/event-stream：终态任务立即返回全部历史事件并关闭连接，事件 id 递增且类型属于 node_finished、waiting_human、failed、completed；带 Last-Event-ID 重连只补发该 id 之后的事件且不产生新的执行尝试；未登录返回 401，跨范围返回 404；
+- POST /api/v1/tasks/{task_id}/retry 只允许可重试的失败任务，其他状态返回 409（code=TASK_NOT_RETRYABLE），任务不存在返回 404；重试只增加该任务的尝试次数与领取代次，其他任务不变；
+- POST /api/v1/tasks/{task_id}/cancel 对终态任务返回 409（code=TASK_NOT_CANCELLABLE），取消成功后状态为 CANCELLED；
+- 工作台返回的失败计数与失败任务列表一致；演示实例存在进行中任务时重置返回 409（code=DEMO_HAS_ACTIVE_TASK）且不执行重置；
+- 任务对象与事件不包含口令、密钥、Cookie、磁盘路径或完整报价。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 行锁、租约、心跳与 Worker 进程；
+双 Worker 并发领取、重复启动、运行中停机与迟到返回的演练需要真实数据库与独立 Worker 进程。
