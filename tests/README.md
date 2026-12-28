@@ -110,7 +110,44 @@ uv run pytest tests/test_workbench_stack.py -v
 - 样例只登记在 `demo_samples`（本地清单），重置后该范围样例清空、另一实例样例保留；
 - API 容器日志不含密码与密码散列。
 
-## 8. 运行全部测试
+## 8. 供应商契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_supplier_contract.py -v
+```
+
+用内存替身替换会话、工作台与供应商存储，逐条断言任务 04 的接口契约：
+- `POST /api/v1/suppliers` 返回 201、服务端生成的非空 `supplier_id`、`status=active`、`revision=1`、
+  范围标识与 UTC ISO 8601 的 `created_at`/`updated_at`；缺少 `Idempotency-Key` 返回 400，
+  缺少 CSRF 或来源不合法返回 403，空名称返回 422；
+- 同名同描述的两个供应商身份不同，相同描述不作为合并依据；
+- 同键同体重试返回原结果（同一 `supplier_id`），同键改体返回 409；
+- 改名后 `supplier_id` 不变、修订递增，按新名称可查到、旧名称只命中另一个身份；
+- 停用的供应商不再出现在默认列表（新导入可选范围），`status=disabled` 与 `status=all` 仍可定位，
+  按身份读取仍返回 200；
+- 分页按 `created_at` 与 `supplier_id` 稳定排序并给出 `next_cursor`；`limit>100`、非法 `limit`、
+  非法 `status`、非法 `cursor` 返回 422；
+- 过期修订写入返回 409（`code=REVISION_CONFLICT` 且含 `current_revision`）且不写入任何修改；
+- 读取与写入都限定在请求范围，跨范围读取与写入返回 404；
+- 未在导航中登记的范围同样可以创建、列出与按身份读取，隔离仍由按范围过滤保证；
+- 供应商路径不会返回 307 重定向：带尾随斜杠的跨范围读取直接返回 404（用 `follow_redirects=False` 断言）。
+
+## 9. 供应商端到端测试（需要 Docker 与本地基础镜像）
+
+```bash
+uv run pytest tests/test_supplier_stack.py -v
+```
+
+使用唯一 Compose 项目名（`listai-supplier-it-<随机>`）与独立命名卷启动真实 API 与 PostgreSQL，
+执行 `alembic upgrade head` 后在容器内按真实 HTTP 走完：登录 → 创建两个同名供应商 →
+同键重放与改体冲突 → 改名 → 停用 → 可选列表 → 历史查询 → 过期写入 → 范围隔离，结束后 `down -v` 清理。
+范围隔离部分包含：未登记范围创建返回 201、从当前范围读取该供应商返回 404，
+以及带尾随斜杠的跨范围读取在不跟随重定向的请求下仍然返回 404（不是 307）。
+断言 `suppliers` 表存在、API 日志不含密码与密码散列。
+
+## 10. 运行全部测试
+
 
 ```bash
 uv run pytest tests -v

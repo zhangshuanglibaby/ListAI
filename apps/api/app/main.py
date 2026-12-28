@@ -15,6 +15,12 @@
 - POST   /api/v1/demos：创建带独立范围标识的演示实例；
 - POST   /api/v1/demos/{demo_id}/reset：预览影响范围或由 admin 确认后重置。
 
+任务 04 的供应商接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/suppliers：创建供应商（必须带 Idempotency-Key，名称不唯一）；
+- GET    /api/v1/suppliers：按范围、状态与名称关键字分页查询；
+- GET    /api/v1/suppliers/{supplier_id}：按身份读取，已停用的仍可读取；
+- PATCH  /api/v1/suppliers/{supplier_id}：按 expected_revision 条件更新或停用。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -30,7 +36,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from . import workspace
+from . import suppliers, workspace
 from .db import check_database
 from .login_throttle import login_throttle
 from .security import (
@@ -95,6 +101,16 @@ SCOPE_FORBIDDEN_ERROR = {
     "code": "scope_forbidden",
     "message": "只允许重置该演示实例自己的范围",
 }
+UNPROCESSABLE_ENTITY_ERROR = {"code": "invalid_request", "message": "请求内容不合法"}
+INVALID_QUERY_ERROR = {"code": "invalid_query", "message": "查询参数不合法"}
+SUPPLIER_NOT_FOUND_ERROR = {
+    "code": "supplier_not_found",
+    "message": "指定的供应商不存在",
+}
+REVISION_CONFLICT_CODE = "REVISION_CONFLICT"
+
+SUPPLIERS_PATH = "/api/v1/suppliers"
+SUPPLIER_CREATE_NAMESPACE = "suppliers:create"
 
 # 设置页只展示固定的模拟站点、模型模式与规则来源；不收集任何店铺凭据。
 SETTINGS_PAYLOAD: dict[str, Any] = {
@@ -109,6 +125,33 @@ app = FastAPI(
     redoc_url=None,
     openapi_url=None,
 )
+
+
+class _SupplierPathNormalizer:
+    """去掉供应商路径的尾随斜杠，避免框架用 307 重定向改写请求。
+
+    跨范围读取必须直接得到 404，不能先得到 307 再由客户端跟随重定向；
+    路径本身不变，只是不再触发斜杠补全重定向。
+    """
+
+    def __init__(self, app: Any) -> None:
+        self.app = app
+
+    async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
+        if scope.get("type") == "http":
+            path = scope.get("path") or ""
+            if (
+                path.startswith(SUPPLIERS_PATH)
+                and len(path) > len(SUPPLIERS_PATH)
+                and path.endswith("/")
+            ):
+                normalized = path.rstrip("/")
+                if normalized:
+                    scope = {**scope, "path": normalized}
+        await self.app(scope, receive, send)
+
+
+app.add_middleware(_SupplierPathNormalizer)
 
 
 class LoginRequest(BaseModel):
@@ -134,6 +177,28 @@ class DemoResetRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     confirm: bool = False
+    scope_id: str | None = None
+
+
+class SupplierCreateRequest(BaseModel):
+    """创建供应商的请求体；名称必填且不要求唯一，描述与范围可选。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str
+    description: str | None = None
+    scope_id: str | None = None
+
+
+class SupplierUpdateRequest(BaseModel):
+    """更新供应商的请求体；expected_revision 必填，其余字段按是否出现决定是否修改。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    name: str | None = None
+    description: str | None = None
+    status: str | None = None
+    expected_revision: int
     scope_id: str | None = None
 
 
@@ -250,7 +315,12 @@ def _finish_idempotent(
 async def _validation_error_handler(
     request: Request, exc: RequestValidationError
 ) -> Response:
-    """请求体不合法时只返回固定错误，不回显任何输入值。"""
+    """请求体不合法时只返回固定错误，不回显任何输入值。
+
+    供应商接口按任务 04 的契约使用 422 表示内容不合法；其余接口保持 400。
+    """
+    if request.url.path.startswith(SUPPLIERS_PATH):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(INVALID_REQUEST_ERROR, 400)
 
 
@@ -577,3 +647,194 @@ def reset_demo_endpoint(
     body = {"status": "reset", "scope_id": demo.scope_id, "impact": impact}
     LOGGER.info("demo instance reset (scope=%s)", demo.scope_id)
     return _finish_idempotent(namespace, idem_key, fingerprint, 200, body)
+
+
+# --- 供应商（任务 04） -------------------------------------------------
+
+
+def _supplier_scope(scope_id: str | None) -> str:
+    """供应商请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。
+
+    供应商记录自带 scope_id，读取与写入都按请求范围过滤：不在该范围内的供应商
+    一律查不到（404）。范围是否已在导航中登记不影响供应商接口，未登记的范围
+    同样可以创建与查询，避免跨范围场景退化成创建失败或读取被重定向。
+    """
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+@app.post(SUPPLIERS_PATH)
+def create_supplier_endpoint(payload: SupplierCreateRequest, request: Request) -> Response:
+    """创建供应商；名称不要求唯一，身份由服务端生成的 supplier_id 决定。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    fingerprint = _fingerprint(SUPPLIER_CREATE_NAMESPACE, payload.model_dump())
+    replay = _replay_idempotent(SUPPLIER_CREATE_NAMESPACE, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    name = payload.name.strip()
+    if not name or len(name) > suppliers.MAX_NAME_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    description = payload.description
+    if description is not None and len(description) > suppliers.MAX_DESCRIPTION_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _supplier_scope(payload.scope_id)
+
+    try:
+        record = suppliers.create_supplier(scope_value, name, description)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier creation failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info("supplier created (scope=%s)", scope_value)
+    return _finish_idempotent(
+        SUPPLIER_CREATE_NAMESPACE, idem_key, fingerprint, 201, record.to_payload()
+    )
+
+
+@app.get(SUPPLIERS_PATH)
+def list_suppliers_endpoint(
+    request: Request,
+    scope_id: str | None = None,
+    status: str | None = None,
+    q: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围、状态与名称关键字分页查询；省略 status 时等于 active（新导入的可选范围）。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = suppliers.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > suppliers.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    status_value = (status or "").strip().lower() or suppliers.ACTIVE_STATUS
+    if status_value != suppliers.STATUS_ALL and status_value not in suppliers.VALID_STATUSES:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _supplier_scope(scope_id)
+
+    try:
+        items, next_cursor = suppliers.list_suppliers(
+            scope_value, status_value, q, cursor, limit_value
+        )
+    except suppliers.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier listing failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {
+            "items": [item.to_payload() for item in items],
+            "next_cursor": next_cursor,
+        },
+        200,
+    )
+
+
+@app.get(SUPPLIERS_PATH + "/{supplier_id}")
+def read_supplier_endpoint(
+    supplier_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取供应商；已停用的仍可读取，不属于请求范围返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _supplier_scope(scope_id)
+
+    try:
+        record = suppliers.get_supplier(scope_value, supplier_id)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier lookup failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(SUPPLIER_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+@app.patch(SUPPLIERS_PATH + "/{supplier_id}")
+def update_supplier_endpoint(
+    supplier_id: str,
+    payload: SupplierUpdateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按期望修订改名、改描述或停用；修订不一致时不写入任何修改并返回当前差异。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    provided = payload.model_fields_set
+    changes: dict[str, Any] = {}
+
+    if "name" in provided:
+        name = (payload.name or "").strip()
+        if not name or len(name) > suppliers.MAX_NAME_LENGTH:
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+        changes["name"] = name
+
+    if "description" in provided:
+        description = payload.description
+        if description is not None and len(description) > suppliers.MAX_DESCRIPTION_LENGTH:
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+        changes["description"] = description
+
+    if "status" in provided:
+        status_value = (payload.status or "").strip().lower()
+        if status_value not in suppliers.VALID_STATUSES:
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+        changes["status"] = status_value
+
+    scope_value = _supplier_scope(
+        scope_id if scope_id is not None else payload.scope_id
+    )
+
+    try:
+        record = suppliers.update_supplier(
+            scope_value, supplier_id, payload.expected_revision, changes
+        )
+    except suppliers.RevisionConflictError as exc:
+        LOGGER.info("supplier update rejected: revision conflict")
+        return _json(
+            {
+                "code": REVISION_CONFLICT_CODE,
+                "message": "供应商已被其他修改更新，本次修改未写入",
+                "supplier_id": supplier_id,
+                "expected_revision": payload.expected_revision,
+                "current_revision": exc.current_revision,
+                "current": exc.current.to_payload(),
+            },
+            409,
+        )
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier update failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(SUPPLIER_NOT_FOUND_ERROR, 404)
+    LOGGER.info("supplier updated (scope=%s)", scope_value)
+    return _json(record.to_payload(), 200)
