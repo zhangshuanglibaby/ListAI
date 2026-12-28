@@ -27,8 +27,12 @@ import {
   type ServiceState,
   type SessionInfo,
   type SettingsPayload,
+  fetchAssetContent,
+  type Asset,
+  type AssetPurpose,
   type Supplier,
   type WorkbenchPayload,
+  uploadAsset,
 } from './api'
 
 const NAV_COLLAPSED_KEY = 'listai.pref.navCollapsed'
@@ -84,6 +88,16 @@ const resetPreview = ref<ResetResult | null>(null)
 const resetBusy = ref(false)
 const resetError = ref('')
 const resetMessage = ref('')
+
+// 本地资料暂存：只展示原文件名与内容摘要，不展示磁盘地址或公开链接
+const assetFile = ref<File | null>(null)
+const assetFileInput = ref<HTMLInputElement | null>(null)
+const assetPurpose = ref<AssetPurpose>('import_source')
+const assetItems = ref<Asset[]>([])
+const assetBusy = ref(false)
+const assetError = ref('')
+const assetMessage = ref('')
+const assetPreview = ref<{ asset: Asset; text: string; objectUrl: string } | null>(null)
 
 const supplierItems = ref<Supplier[]>([])
 const supplierNextCursor = ref<string | null>(null)
@@ -200,6 +214,7 @@ function clearProtected() {
   demoMessage.value = ''
   clearSupplierState()
   clearProductState()
+  clearAssetState()
   productScopeId.value = ''
 }
 
@@ -224,6 +239,8 @@ function applySnapshot(payload: WorkbenchPayload) {
   productScopeId.value = payload.scope_id
   clearProductState()
   void loadProducts()
+  // 资料列表同样跟随当前范围：切换范围后不保留上一个范围的资料
+  clearAssetState()
 }
 
 async function loadSnapshot(scopeId?: string | null) {
@@ -425,6 +442,104 @@ async function confirmReset() {
 function cancelReset() {
   resetPreview.value = null
   resetError.value = ''
+}
+
+// 资料请求序号：只允许最新一次请求写入界面
+let assetSeq = 0
+
+function revokeAssetPreview() {
+  if (assetPreview.value?.objectUrl) {
+    URL.revokeObjectURL(assetPreview.value.objectUrl)
+  }
+  assetPreview.value = null
+}
+
+function clearAssetState() {
+  assetSeq += 1
+  revokeAssetPreview()
+  assetBusy.value = false
+  assetFile.value = null
+  assetItems.value = []
+  assetError.value = ''
+  assetMessage.value = ''
+  if (assetFileInput.value) {
+    assetFileInput.value.value = ''
+  }
+}
+
+function onAssetFileChange(event: Event) {
+  const target = event.target as HTMLInputElement | null
+  assetFile.value = target?.files?.[0] ?? null
+  assetError.value = ''
+}
+
+async function submitUploadAsset() {
+  const current = session.value
+  const file = assetFile.value
+  if (!current) return
+  if (!file) {
+    assetError.value = '请先选择本地文件。'
+    return
+  }
+  const seq = ++assetSeq
+  assetBusy.value = true
+  assetError.value = ''
+  assetMessage.value = ''
+  const result = await uploadAsset({
+    file,
+    purpose: assetPurpose.value,
+    scopeId: currentScopeId.value || null,
+    csrfToken: current.csrf_token,
+  })
+  if (seq !== assetSeq) return
+  assetBusy.value = false
+  if (!result.ok) {
+    assetError.value = result.message
+    return
+  }
+  assetFile.value = null
+  if (assetFileInput.value) {
+    assetFileInput.value.value = ''
+  }
+  assetItems.value = [
+    result.data,
+    ...assetItems.value.filter((item) => item.asset_id !== result.data.asset_id),
+  ]
+  assetMessage.value = `已暂存 ${result.data.original_filename}（身份 ${result.data.asset_id}）。`
+}
+
+async function previewAsset(item: Asset) {
+  const result = await fetchAssetContent(item.asset_id, item.scope_id)
+  if (!result.ok) {
+    assetError.value = result.message
+    return
+  }
+  revokeAssetPreview()
+  let text = ''
+  let objectUrl = ''
+  if (item.mime_type === 'text/plain') {
+    text = await result.data.text()
+  } else if (item.mime_type.startsWith('image/')) {
+    // 预览只在浏览器内存中生成临时对象地址，不指向磁盘或外部地址
+    objectUrl = URL.createObjectURL(result.data)
+  }
+  assetPreview.value = { asset: item, text, objectUrl }
+}
+
+async function downloadAsset(item: Asset) {
+  const result = await fetchAssetContent(item.asset_id, item.scope_id)
+  if (!result.ok) {
+    assetError.value = result.message
+    return
+  }
+  const objectUrl = URL.createObjectURL(result.data)
+  const anchor = document.createElement('a')
+  anchor.href = objectUrl
+  anchor.download = item.original_filename
+  document.body.appendChild(anchor)
+  anchor.click()
+  anchor.remove()
+  URL.revokeObjectURL(objectUrl)
 }
 
 // 供应商请求序号：只允许最新一次请求写入界面
@@ -1493,6 +1608,99 @@ onMounted(() => {
               <li v-for="file in samples" :key="file">{{ file }}</li>
             </ul>
             <p class="meta">样例只在导入任务中接入，不会直接写入已审批商品。</p>
+
+            <h3>本地资料暂存</h3>
+            <p class="meta">
+              通过本地文件选择器暂存 XLSX、纯文本或图片；资料按服务端身份读取，只展示原文件名与内容摘要，不展示磁盘地址或公开链接。
+            </p>
+            <form class="demo-form" @submit.prevent="submitUploadAsset">
+              <label class="field">
+                <span>选择本地文件</span>
+                <input
+                  ref="assetFileInput"
+                  type="file"
+                  accept=".xlsx,text/plain,image/png,image/jpeg"
+                  data-testid="asset-file"
+                  @change="onAssetFileChange"
+                />
+              </label>
+              <label class="field">
+                <span>用途</span>
+                <select v-model="assetPurpose" data-testid="asset-purpose">
+                  <option value="import_source">导入来源（暂存，重置时清理）</option>
+                  <option value="test_set">评测集（共享内容，重置后仍可读取）</option>
+                </select>
+              </label>
+              <button type="submit" :disabled="assetBusy" data-testid="asset-upload">
+                暂存到当前范围
+              </button>
+            </form>
+            <p v-if="assetError" class="error" role="alert" data-testid="asset-error">
+              {{ assetError }}
+            </p>
+            <p v-if="assetMessage" class="meta" data-testid="asset-message">
+              {{ assetMessage }}
+            </p>
+
+            <ul v-if="assetItems.length" class="supplier-list" data-testid="asset-list">
+              <li
+                v-for="item in assetItems"
+                :key="item.asset_id"
+                class="supplier-item"
+                :data-testid="'asset-item-' + item.asset_id"
+              >
+                <p class="supplier-title">
+                  <span class="supplier-name">{{ item.original_filename }}</span>
+                  <span class="badge">{{ item.purpose === 'test_set' ? '共享内容' : '暂存' }}</span>
+                </p>
+                <p class="meta">身份：{{ item.asset_id }}</p>
+                <p class="meta">摘要：{{ item.digest }}</p>
+                <p class="meta">
+                  类型：{{ item.mime_type }}，大小 {{ item.size_bytes }} 字节，范围
+                  {{ item.scope_id }}
+                </p>
+                <div class="supplier-actions">
+                  <button
+                    type="button"
+                    :data-testid="'asset-preview-' + item.asset_id"
+                    @click="previewAsset(item)"
+                  >
+                    预览
+                  </button>
+                  <button
+                    type="button"
+                    :data-testid="'asset-download-' + item.asset_id"
+                    @click="downloadAsset(item)"
+                  >
+                    下载
+                  </button>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="meta" data-testid="asset-empty">当前范围还没有暂存资料。</p>
+
+            <div v-if="assetPreview" class="supplier-editor" data-testid="asset-preview">
+              <h3>受控预览：{{ assetPreview.asset.original_filename }}</h3>
+              <p class="meta">摘要：{{ assetPreview.asset.digest }}</p>
+              <pre
+                v-if="assetPreview.text"
+                class="plain-list"
+                data-testid="asset-preview-text"
+              >{{ assetPreview.text }}</pre>
+              <img
+                v-if="assetPreview.objectUrl"
+                :src="assetPreview.objectUrl"
+                :alt="assetPreview.asset.original_filename"
+                data-testid="asset-preview-image"
+              />
+              <p
+                v-else-if="!assetPreview.text"
+                class="meta"
+                data-testid="asset-preview-note"
+              >
+                该格式不提供页面内预览，请按身份下载原始内容。
+              </p>
+            </div>
 
             <h3>初始化演示实例</h3>
             <form class="demo-form" @submit.prevent="submitCreateDemo">

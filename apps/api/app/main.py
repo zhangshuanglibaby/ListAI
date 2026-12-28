@@ -28,6 +28,11 @@
 - PATCH  /api/v1/products/{product_id}：按 expected_revision 条件更新；
 - POST   /api/v1/products/{product_id}/archive：按 expected_revision 条件归档。
 
+任务 09 的本地资料接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/assets：multipart/form-data 暂存本地资料（必须带 Idempotency-Key）；
+- GET    /api/v1/assets/{asset_id}：按身份与范围读取资料元数据；
+- GET    /api/v1/assets/{asset_id}/content：按身份与范围返回受控内容流。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -43,7 +48,7 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, ConfigDict
 
-from . import products, suppliers, workspace
+from . import assets, products, suppliers, workspace
 from .db import check_database
 from .login_throttle import login_throttle
 from .security import (
@@ -126,6 +131,22 @@ PRODUCT_CREATE_NAMESPACE = "products:create"
 PRODUCT_NOT_FOUND_ERROR = {
     "code": "product_not_found",
     "message": "指定的商品不存在",
+}
+
+ASSETS_PATH = "/api/v1/assets"
+ASSET_UPLOAD_NAMESPACE = "assets:upload"
+ASSET_NOT_FOUND_ERROR = {"code": "ASSET_NOT_FOUND", "message": "指定的资料不存在"}
+ASSET_TOO_LARGE_ERROR = {
+    "code": "ASSET_TOO_LARGE",
+    "message": "文件超过大小上限",
+}
+ASSET_FORMAT_REJECTED_ERROR = {
+    "code": "ASSET_FORMAT_REJECTED",
+    "message": "文件格式或内容不被接受",
+}
+ASSET_READ_TIMEOUT_ERROR = {
+    "code": "asset_read_timeout",
+    "message": "读取上传内容超时",
 }
 
 # 设置页只展示固定的模拟站点、模型模式与规则来源；不收集任何店铺凭据。
@@ -681,6 +702,8 @@ def reset_demo_endpoint(
         except workspace.WorkspaceStoreError:
             LOGGER.error("reset preview failed: workspace storage unavailable")
             return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 资料计数只读，不执行任何清理；存储不可用时不影响其他数据。
+        impact.update(_assets_impact(demo.scope_id, execute=False))
         body = {"status": "preview", "scope_id": demo.scope_id, "impact": impact}
         return _finish_idempotent(namespace, idem_key, fingerprint, 200, body)
 
@@ -693,6 +716,8 @@ def reset_demo_endpoint(
         LOGGER.error("reset failed: workspace storage unavailable")
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
 
+    # 只清理该范围内未被引用的暂存文件；共享内容与其他范围不受影响。
+    impact.update(_assets_impact(demo.scope_id, execute=True))
     body = {"status": "reset", "scope_id": demo.scope_id, "impact": impact}
     LOGGER.info("demo instance reset (scope=%s)", demo.scope_id)
     return _finish_idempotent(namespace, idem_key, fingerprint, 200, body)
@@ -1157,3 +1182,205 @@ def archive_product_endpoint(
     return _finish_idempotent(
         namespace, idem_key, fingerprint, 200, record.to_payload()
     )
+
+
+# --- 本地资料暂存与受控预览（任务 09） ---------------------------------
+
+
+def _asset_scope(scope_id: str | None) -> str:
+    """资料请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。
+
+    资料记录自带 scope_id，读取按请求范围过滤：不在该范围内的资料一律查不到（404），
+    指定该资料自己的 scope_id 后才可读取。
+    """
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _assets_impact(scope_id: str, *, execute: bool) -> dict[str, int]:
+    """演示重置时的资料计数或清理结果；资料存储不可用时不影响其他数据。"""
+    try:
+        if execute:
+            return assets.cleanup_scope(scope_id)
+        return assets.count_scope_data(scope_id)
+    except assets.AssetStoreError:
+        LOGGER.error("asset cleanup unavailable (scope=%s)", scope_id)
+        return {"assets": 0, "assets_cleanup_pending": 0}
+
+
+@app.post(ASSETS_PATH)
+async def upload_asset_endpoint(request: Request) -> Response:
+    """暂存一份本地资料；身份由服务端生成，原文件名只用于展示。
+
+    格式、尺寸、解析规模与读取时间都有上限；被拒的请求不建档。
+    相同 Idempotency-Key 与相同内容重试返回原结果；相同键但内容不同返回 409。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    body_budget = assets.MAX_BYTES + assets.MULTIPART_OVERHEAD_BYTES
+    declared_length = (request.headers.get("content-length") or "").strip()
+    if declared_length.isdigit() and int(declared_length) > body_budget:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+
+    content_type = request.headers.get("content-type") or ""
+    if not content_type.lower().startswith("multipart/form-data"):
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    try:
+        body = await assets.read_request_body(
+            request, body_budget, assets.READ_DEADLINE_SECONDS
+        )
+    except assets.AssetTooLarge:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+    except assets.AssetReadTimeout:
+        return _json(ASSET_READ_TIMEOUT_ERROR, 408)
+    except Exception:  # noqa: BLE001 - 读取失败按请求格式不正确处理
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    try:
+        parts = assets.parse_multipart(body, content_type)
+    except assets.AssetTooLarge:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+    except assets.InvalidMultipart:
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    file_part = None
+    fields: dict[str, str] = {}
+    for part in parts:
+        if part.name == "file" and part.is_file:
+            if file_part is None:
+                file_part = part
+        elif part.filename is None:
+            fields[part.name] = part.data.decode("utf-8", errors="replace")
+
+    if file_part is None:
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    purpose = (fields.get("purpose") or "").strip()
+    if purpose not in assets.VALID_PURPOSES:
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    scope_value = (fields.get("scope_id") or "").strip() or NORMAL_SCOPE_ID
+    if not assets.is_valid_scope_id(scope_value):
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    data = file_part.data
+    digest = assets.compute_digest(data)
+    fingerprint = _fingerprint(
+        ASSET_UPLOAD_NAMESPACE,
+        {"digest": digest, "purpose": purpose, "scope_id": scope_value},
+    )
+    replay = _replay_idempotent(ASSET_UPLOAD_NAMESPACE, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        mime_type = assets.validate_upload(file_part.content_type, data)
+    except assets.AssetTooLarge:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+    except assets.AssetFormatRejected:
+        LOGGER.info("asset rejected: format or content not accepted")
+        return _json(ASSET_FORMAT_REJECTED_ERROR, 415)
+
+    try:
+        record, _created = assets.stage_asset(
+            scope_value, purpose, file_part.filename, mime_type, data
+        )
+    except assets.AssetStoreError:
+        LOGGER.error("asset staging failed: asset storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    try:
+        assets.purge_expired()
+    except assets.AssetStoreError:
+        LOGGER.warning("expired asset purge skipped: asset storage unavailable")
+
+    LOGGER.info(
+        "asset staged (scope=%s, purpose=%s, size=%d)",
+        scope_value,
+        purpose,
+        record.size_bytes,
+    )
+    return _finish_idempotent(
+        ASSET_UPLOAD_NAMESPACE, idem_key, fingerprint, 201, record.to_payload()
+    )
+
+
+@app.get(ASSETS_PATH + "/{asset_id}")
+def read_asset_endpoint(
+    asset_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取资料元数据；不属于请求范围或标识非法时返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _asset_scope(scope_id)
+    if not assets.is_valid_asset_id(asset_id):
+        return _json(ASSET_NOT_FOUND_ERROR, 404)
+
+    try:
+        record = assets.get_asset(scope_value, asset_id)
+    except assets.AssetStoreError:
+        LOGGER.error("asset lookup failed: asset storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(ASSET_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+@app.get(ASSETS_PATH + "/{asset_id}/content")
+def read_asset_content_endpoint(
+    asset_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """校验范围后返回受控内容流：原始字节、登记的 mime_type 与 attachment 处置。
+
+    响应不含磁盘地址，也不重定向到任何外部地址。
+    """
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _asset_scope(scope_id)
+    if not assets.is_valid_asset_id(asset_id):
+        return _json(ASSET_NOT_FOUND_ERROR, 404)
+
+    try:
+        record = assets.get_asset(scope_value, asset_id)
+        data = assets.read_asset_content(record) if record is not None else None
+    except assets.AssetStoreError:
+        LOGGER.error("asset content lookup failed: asset storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None or data is None:
+        return _json(ASSET_NOT_FOUND_ERROR, 404)
+
+    headers = {
+        "Cache-Control": "no-store",
+        "Content-Type": record.mime_type,
+        "Content-Disposition": assets.content_disposition(record.original_filename),
+        "X-Content-Digest": record.digest,
+        "X-Content-Type-Options": "nosniff",
+    }
+    return Response(content=data, status_code=200, headers=headers)
+
+
+@app.get(ASSETS_PATH + "/{asset_id:path}")
+def read_asset_fallback_endpoint(
+    asset_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """任何含路径分隔符或 .. 的标识都不是服务端生成的身份：直接 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    LOGGER.info("asset read rejected: identifier is not a server generated identity")
+    return _json(ASSET_NOT_FOUND_ERROR, 404)
