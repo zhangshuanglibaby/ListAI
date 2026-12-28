@@ -35,14 +35,44 @@ uv run pytest tests/test_bootstrap_stack.py -v
 
 注意：端到端测试不会驱动真实浏览器，页面渲染逻辑由 Vue 组件基于同一 `/api/v1/health` 状态映射；浏览器层面的手工确认步骤见 `START.md`。
 
-## 3. 前端类型检查
+## 3. admin 会话契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_session_contract.py -v
+```
+
+用内存替身替换会话存储，逐条断言任务 02 的接口契约：
+- 登录成功下发带 `HttpOnly` 与 `SameSite` 的 Cookie，响应体与日志都不含密码、散列、会话令牌或会话摘要，服务端只保存摘要；
+- 密码错误与用户名不存在返回相同的 401 错误体；未注入凭据时同样按失败处理；
+- 未登录、错误 Cookie、过期会话访问 `GET /api/v1/session` 返回 401，有效会话返回非空 `csrf_token`；
+- `DELETE /api/v1/session` 缺少 CSRF、CSRF 错误、来源不在允许列表或缺少 Origin 时返回 403，且不撤销会话；校验通过返回 204，之后旧 Cookie 重放返回 401；
+- 同一来源连续失败 5 次后，第 6 次及之后的登录请求返回 429；
+- 会话存储不可用时返回通用 503；`/api/v1/health` 契约保持不变。
+
+## 4. admin 会话端到端测试（需要 Docker 与本地基础镜像）
+
+```bash
+uv run pytest tests/test_session_stack.py -v
+```
+
+使用唯一 Compose 项目名（`listai-session-it-<随机>`）与独立命名卷启动真实 API 与 PostgreSQL，
+叠加 `tests/compose.test.yaml` 撤销宿主端口发布并把默认网络设为 internal；测试通过环境变量注入
+admin 凭据与允许来源，结束后执行 `down -v` 清理。断言：
+- `sessions` 表存在且包含 `token_digest`、`expires_at`、`revoked_at`；
+- 登录 Cookie 保护、来源与 CSRF 校验、退出后重放被拒、过期会话被拒、登录失败提示统一；
+- 数据库中不存在以原始令牌作为 `token_digest` 的记录；
+- 连续失败 5 次后第 6 次返回 429；
+- API 容器日志不含密码、散列与会话令牌。
+
+## 5. 前端类型检查
 
 ```bash
 pnpm install
 pnpm --filter @listai/web typecheck
 ```
 
-## 4. 运行全部测试
+## 6. 运行全部测试
 
 ```bash
 uv run pytest tests -v

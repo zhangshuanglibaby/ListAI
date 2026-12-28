@@ -29,6 +29,11 @@ services:
       POSTGRES_PASSWORD: listai
       POSTGRES_DB: listai
       LISTAI_PRIVATE_DATA_DIR: /data/private
+      # admin 凭据由服务端注入；仓库不提交任何散列，未注入时登录一律按失败处理
+      LISTAI_ADMIN_USERNAME: "${LISTAI_ADMIN_USERNAME:-admin}"
+      LISTAI_ADMIN_PASSWORD_SALT: "${LISTAI_ADMIN_PASSWORD_SALT:-}"
+      LISTAI_ADMIN_PASSWORD_HASH: "${LISTAI_ADMIN_PASSWORD_HASH:-}"
+      LISTAI_ALLOWED_ORIGIN: "${LISTAI_ALLOWED_ORIGIN:-http://127.0.0.1:5173,http://localhost:5173}"
     depends_on:
       - db
     volumes:
