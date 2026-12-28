@@ -1,0 +1,83 @@
+:root {
+  color-scheme: light;
+  font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', 'PingFang SC', 'Microsoft YaHei', sans-serif;
+  color: #1f2933;
+  background: #f5f7fa;
+}
+
+body {
+  margin: 0;
+}
+
+.page {
+  max-width: 640px;
+  margin: 0 auto;
+  padding: 48px 20px;
+}
+
+h1 {
+  font-size: 24px;
+  margin: 0 0 8px;
+}
+
+.lead {
+  color: #52606d;
+  line-height: 1.6;
+  margin: 0 0 24px;
+}
+
+.card {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+  padding: 24px;
+  border-radius: 12px;
+  background: #ffffff;
+  border: 1px solid #d9e2ec;
+  box-shadow: 0 2px 8px rgba(15, 23, 42, 0.06);
+}
+
+.label {
+  font-size: 13px;
+  color: #52606d;
+}
+
+strong {
+  font-size: 28px;
+}
+
+.card[data-status='available'] strong {
+  color: #0b7a3e;
+}
+
+.card[data-status='unavailable'] strong {
+  color: #b42318;
+}
+
+.message {
+  margin: 0;
+  line-height: 1.6;
+}
+
+.meta {
+  margin: 0;
+  font-size: 13px;
+  color: #7b8794;
+}
+
+button {
+  align-self: flex-start;
+  margin-top: 8px;
+  padding: 8px 16px;
+  border-radius: 8px;
+  border: 1px solid #1f2933;
+  background: #1f2933;
+  color: #ffffff;
+  font-size: 14px;
+  cursor: pointer;
+}
+
+button:disabled {
+  opacity: 0.6;
+  cursor: not-allowed;
+}
