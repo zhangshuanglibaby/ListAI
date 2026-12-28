@@ -516,3 +516,89 @@ export async function archiveProduct(
     csrfToken,
   )
 }
+
+export type AssetPurpose = 'import_source' | 'test_set'
+
+export interface Asset {
+  asset_id: string
+  digest: string
+  purpose: string
+  original_filename: string
+  size_bytes: number
+  mime_type: string
+  scope_id: string
+  status: string
+}
+
+export async function uploadAsset(params: {
+  file: File
+  purpose: AssetPurpose
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<Asset>> {
+  const form = new FormData()
+  form.append('file', params.file, params.file.name)
+  form.append('purpose', params.purpose)
+  if (params.scopeId) {
+    form.append('scope_id', params.scopeId)
+  }
+  try {
+    const response = await fetch('/api/v1/assets', {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': params.csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: form,
+    })
+    if (response.ok) {
+      return { ok: true, data: (await response.json()) as Asset }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      message: await readErrorMessage(response, '暂存失败，请重试。'),
+    }
+  } catch {
+    return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
+  }
+}
+
+export async function fetchAsset(
+  assetId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<Asset>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<Asset>(`/api/v1/assets/${encodeURIComponent(assetId)}${query}`)
+}
+
+export async function fetchAssetContent(
+  assetId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<Blob>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  try {
+    const response = await fetch(
+      `/api/v1/assets/${encodeURIComponent(assetId)}/content${query}`,
+      {
+        method: 'GET',
+        headers: { accept: '*/*' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      },
+    )
+    if (response.ok) {
+      return { ok: true, data: await response.blob() }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      message: await readErrorMessage(response, '读取失败，请重试。'),
+    }
+  } catch {
+    return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
+  }
+}
