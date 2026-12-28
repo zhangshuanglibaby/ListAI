@@ -2,20 +2,25 @@
 import { computed, onMounted, ref } from 'vue'
 import {
   createDemo,
+  createSupplier,
   fetchHealth,
   fetchScopes,
   fetchSession,
   fetchSettings,
+  fetchSuppliers,
   fetchWorkbench,
   login,
   logout,
   resetDemo,
+  updateSupplier,
   type ModuleItem,
   type ResetResult,
+  type RevisionConflictPayload,
   type ScopeItem,
   type ServiceState,
   type SessionInfo,
   type SettingsPayload,
+  type Supplier,
   type WorkbenchPayload,
 } from './api'
 
@@ -72,6 +77,24 @@ const resetPreview = ref<ResetResult | null>(null)
 const resetBusy = ref(false)
 const resetError = ref('')
 const resetMessage = ref('')
+
+const supplierItems = ref<Supplier[]>([])
+const supplierNextCursor = ref<string | null>(null)
+const supplierStatus = ref<string>('active')
+const supplierQuery = ref('')
+const supplierLoading = ref(false)
+const supplierBusy = ref(false)
+const supplierError = ref('')
+const supplierMessage = ref('')
+const newSupplierName = ref('')
+const newSupplierDescription = ref('')
+const editingSupplierId = ref('')
+const editName = ref('')
+const editDescription = ref('')
+const editStatus = ref<string>('active')
+const editRevision = ref(0)
+const editError = ref('')
+const editConflict = ref<RevisionConflictPayload | null>(null)
 
 const STATUS_LABEL: Record<ServiceState, string> = {
   checking: '检查中',
@@ -136,6 +159,7 @@ function clearProtected() {
   resetMessage.value = ''
   demoError.value = ''
   demoMessage.value = ''
+  clearSupplierState()
 }
 
 async function loadSettings() {
@@ -152,6 +176,9 @@ function applySnapshot(payload: WorkbenchPayload) {
   workbench.value = payload
   modules.value = Array.isArray(payload.modules) ? payload.modules : []
   writePreference(SCOPE_KEY, payload.scope_id)
+  // 供应商列表跟随当前范围重新读取，不保留上一个范围的结果
+  clearSupplierState()
+  void loadSuppliers()
 }
 
 async function loadSnapshot(scopeId?: string | null) {
@@ -355,6 +382,168 @@ function cancelReset() {
   resetError.value = ''
 }
 
+// 供应商请求序号：只允许最新一次请求写入界面
+let supplierSeq = 0
+
+function clearSupplierState() {
+  supplierSeq += 1
+  supplierItems.value = []
+  supplierNextCursor.value = null
+  supplierError.value = ''
+  supplierMessage.value = ''
+  editingSupplierId.value = ''
+  editError.value = ''
+  editConflict.value = null
+}
+
+async function loadSuppliers(options?: { append?: boolean }) {
+  const scopeId = currentScopeId.value
+  const seq = ++supplierSeq
+  supplierLoading.value = true
+  supplierError.value = ''
+  const result = await fetchSuppliers({
+    scopeId: scopeId || null,
+    status: supplierStatus.value,
+    q: supplierQuery.value.trim() || null,
+    cursor: options?.append ? supplierNextCursor.value : null,
+  })
+  if (seq !== supplierSeq) return
+  supplierLoading.value = false
+  if (!result.ok) {
+    supplierError.value = result.message
+    return
+  }
+  const items = Array.isArray(result.data.items) ? result.data.items : []
+  supplierItems.value = options?.append ? [...supplierItems.value, ...items] : items
+  supplierNextCursor.value = result.data.next_cursor ?? null
+}
+
+function searchSuppliers() {
+  void loadSuppliers()
+}
+
+function loadMoreSuppliers() {
+  if (!supplierNextCursor.value) return
+  void loadSuppliers({ append: true })
+}
+
+async function submitCreateSupplier() {
+  const current = session.value
+  const name = newSupplierName.value.trim()
+  if (!current) return
+  if (!name) {
+    supplierError.value = '请填写供应商名称。'
+    return
+  }
+  supplierBusy.value = true
+  supplierError.value = ''
+  supplierMessage.value = ''
+  const description = newSupplierDescription.value.trim()
+  const result = await createSupplier(
+    { name, description: description || null, scope_id: currentScopeId.value || null },
+    current.csrf_token,
+  )
+  supplierBusy.value = false
+  if (!result.ok) {
+    supplierError.value = result.message
+    return
+  }
+  newSupplierName.value = ''
+  newSupplierDescription.value = ''
+  supplierMessage.value = `已创建供应商 ${result.data.name}（身份 ${result.data.supplier_id}）。`
+  await loadSuppliers()
+}
+
+function startEditSupplier(item: Supplier) {
+  editingSupplierId.value = item.supplier_id
+  editName.value = item.name
+  editDescription.value = item.description ?? ''
+  editStatus.value = item.status
+  editRevision.value = item.revision
+  editConflict.value = null
+  editError.value = ''
+}
+
+function cancelEditSupplier() {
+  editingSupplierId.value = ''
+  editError.value = ''
+  editConflict.value = null
+}
+
+async function submitUpdateSupplier() {
+  const current = session.value
+  const supplierId = editingSupplierId.value
+  if (!current || !supplierId) return
+  const name = editName.value.trim()
+  if (!name) {
+    editError.value = '供应商名称不能为空。'
+    return
+  }
+  supplierBusy.value = true
+  editError.value = ''
+  const result = await updateSupplier(
+    supplierId,
+    {
+      name,
+      description: editDescription.value.trim() || null,
+      status: editStatus.value,
+      expected_revision: editRevision.value,
+    },
+    current.csrf_token,
+    currentScopeId.value || null,
+  )
+  supplierBusy.value = false
+  if (result.ok) {
+    editConflict.value = null
+    editingSupplierId.value = ''
+    supplierMessage.value = `已更新供应商 ${result.data.name}（修订 ${result.data.revision}）。`
+    await loadSuppliers()
+    return
+  }
+  if (result.conflict) {
+    // 过期页面：只展示服务端当前值与本次修改的差异，不覆盖其他修改
+    editConflict.value = result.conflict
+    editError.value = result.message
+    return
+  }
+  editError.value = result.message
+}
+
+function adoptServerValues() {
+  const serverSide = editConflict.value?.current
+  if (!serverSide) return
+  editName.value = serverSide.name
+  editDescription.value = serverSide.description ?? ''
+  editStatus.value = serverSide.status
+  editRevision.value = serverSide.revision
+  editConflict.value = null
+  editError.value = ''
+}
+
+async function disableSupplier(item: Supplier) {
+  const current = session.value
+  if (!current) return
+  supplierBusy.value = true
+  supplierError.value = ''
+  const result = await updateSupplier(
+    item.supplier_id,
+    { status: 'disabled', expected_revision: item.revision },
+    current.csrf_token,
+    currentScopeId.value || null,
+  )
+  supplierBusy.value = false
+  if (!result.ok) {
+    supplierError.value = result.conflict
+      ? `该供应商已被其他修改更新（当前修订 ${result.conflict.current_revision ?? '未知'}），本次停用未写入。`
+      : result.message
+    // 重新读取服务端状态，避免页面停留在过期修订
+    await loadSuppliers()
+    return
+  }
+  supplierMessage.value = `已停用供应商 ${result.data.name}，历史查询仍可定位。`
+  await loadSuppliers()
+}
+
 onMounted(() => {
   navCollapsed.value = readPreference(NAV_COLLAPSED_KEY) === '1'
   void refresh()
@@ -525,6 +714,177 @@ onMounted(() => {
             <p class="meta">
               本页只显示固定的模拟美国站，不收集店铺域名、令牌或任何绑定凭据，也不提供店铺连接入口。
             </p>
+
+            <h3>供应商</h3>
+            <p class="meta">
+              身份由服务端标识决定，改名不改变身份；名称可以重复，相同描述不作为合并依据。
+            </p>
+
+            <form class="supplier-form" @submit.prevent="submitCreateSupplier">
+              <label class="field">
+                <span>供应商名称</span>
+                <input
+                  v-model="newSupplierName"
+                  type="text"
+                  data-testid="supplier-name"
+                  placeholder="例如：华东工厂"
+                />
+              </label>
+              <label class="field">
+                <span>描述（可选）</span>
+                <input
+                  v-model="newSupplierDescription"
+                  type="text"
+                  data-testid="supplier-description"
+                />
+              </label>
+              <button type="submit" :disabled="supplierBusy" data-testid="supplier-create">
+                新增供应商
+              </button>
+            </form>
+
+            <form class="supplier-form" @submit.prevent="searchSuppliers">
+              <label class="field">
+                <span>按名称查找</span>
+                <input
+                  v-model="supplierQuery"
+                  type="text"
+                  data-testid="supplier-query"
+                  placeholder="名称包含"
+                />
+              </label>
+              <label class="field">
+                <span>状态</span>
+                <select v-model="supplierStatus" data-testid="supplier-status-filter">
+                  <option value="active">启用（新导入可选范围）</option>
+                  <option value="disabled">已停用</option>
+                  <option value="all">全部（历史查询）</option>
+                </select>
+              </label>
+              <button type="submit" :disabled="supplierLoading" data-testid="supplier-search">
+                查询
+              </button>
+            </form>
+
+            <p v-if="supplierError" class="error" role="alert" data-testid="supplier-error">
+              {{ supplierError }}
+            </p>
+            <p v-if="supplierMessage" class="meta" data-testid="supplier-message">
+              {{ supplierMessage }}
+            </p>
+            <p v-if="supplierLoading" class="meta">正在读取供应商…</p>
+
+            <ul v-if="supplierItems.length" class="supplier-list" data-testid="supplier-list">
+              <li
+                v-for="item in supplierItems"
+                :key="item.supplier_id"
+                class="supplier-item"
+                :data-testid="'supplier-item-' + item.supplier_id"
+              >
+                <p class="supplier-title">
+                  <span class="supplier-name">{{ item.name }}</span>
+                  <span class="badge">{{ item.status === 'active' ? '启用' : '已停用' }}</span>
+                  <span class="meta">修订 {{ item.revision }}</span>
+                </p>
+                <p class="meta">身份：{{ item.supplier_id }}</p>
+                <p v-if="item.description" class="meta">描述：{{ item.description }}</p>
+                <div class="supplier-actions">
+                  <button
+                    type="button"
+                    :disabled="supplierBusy"
+                    :data-testid="'supplier-edit-' + item.supplier_id"
+                    @click="startEditSupplier(item)"
+                  >
+                    编辑
+                  </button>
+                  <button
+                    v-if="item.status === 'active'"
+                    type="button"
+                    :disabled="supplierBusy"
+                    :data-testid="'supplier-disable-' + item.supplier_id"
+                    @click="disableSupplier(item)"
+                  >
+                    停用
+                  </button>
+                </div>
+              </li>
+            </ul>
+            <p v-else class="meta" data-testid="supplier-empty">当前条件下没有供应商。</p>
+
+            <button
+              v-if="supplierNextCursor"
+              type="button"
+              :disabled="supplierLoading"
+              data-testid="supplier-more"
+              @click="loadMoreSuppliers"
+            >
+              加载更多
+            </button>
+
+            <div v-if="editingSupplierId" class="supplier-editor" data-testid="supplier-editor">
+              <h3>编辑供应商</h3>
+              <label class="field">
+                <span>名称</span>
+                <input v-model="editName" type="text" data-testid="supplier-edit-name" />
+              </label>
+              <label class="field">
+                <span>描述</span>
+                <input
+                  v-model="editDescription"
+                  type="text"
+                  data-testid="supplier-edit-description"
+                />
+              </label>
+              <label class="field">
+                <span>状态</span>
+                <select v-model="editStatus" data-testid="supplier-edit-status">
+                  <option value="active">启用</option>
+                  <option value="disabled">已停用</option>
+                </select>
+              </label>
+              <p class="meta">
+                基于修订 {{ editRevision }} 提交；修订不一致时只显示差异，不覆盖其他修改。
+              </p>
+              <div class="supplier-actions">
+                <button
+                  type="button"
+                  :disabled="supplierBusy"
+                  data-testid="supplier-save"
+                  @click="submitUpdateSupplier"
+                >
+                  保存修改
+                </button>
+                <button
+                  type="button"
+                  :disabled="supplierBusy"
+                  data-testid="supplier-cancel"
+                  @click="cancelEditSupplier"
+                >
+                  取消
+                </button>
+              </div>
+              <p v-if="editError" class="error" role="alert" data-testid="supplier-edit-error">
+                {{ editError }}
+              </p>
+              <div v-if="editConflict" class="impact" data-testid="supplier-conflict">
+                <p class="message">
+                  该供应商已被其他修改更新（当前修订
+                  {{ editConflict.current_revision ?? '未知' }}），本次修改未写入。
+                </p>
+                <ul class="plain-list">
+                  <li>服务端名称：{{ editConflict.current?.name ?? '—' }}</li>
+                  <li>服务端描述：{{ editConflict.current?.description ?? '—' }}</li>
+                  <li>服务端状态：{{ editConflict.current?.status ?? '—' }}</li>
+                </ul>
+                <button
+                  type="button"
+                  data-testid="supplier-conflict-adopt"
+                  @click="adoptServerValues"
+                >
+                  载入服务端当前值
+                </button>
+              </div>
+            </div>
           </section>
 
           <section
