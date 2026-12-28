@@ -203,3 +203,43 @@ uv run pytest tests/test_session_contract.py -v
 # 需要 Docker 的端到端测试（隔离 Compose 项目，注入测试凭据）
 uv run pytest tests/test_session_stack.py -v
 ```
+
+## 11. 工作台导航与演示实例管理（任务 03）
+
+登录后进入工作台：导航列出八个模块（只有工作台与设置已启用，其余标注“未启用”），
+面包屑显示当前模块与当前范围，导航折叠偏好与当前范围保存在浏览器本地，
+助手入口可展开并说明当前任务未启用助手能力；切换范围时重新读取服务端快照，不展示旧范围信息。
+
+### 11.1 接口契约
+
+除登录与 `/api/v1/health` 外，以下接口都要求同源 admin 会话；写请求必须携带 `Origin`、`X-CSRF-Token`
+与 `Idempotency-Key`。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| `GET /api/v1/settings` | 200；`store` 固定为 `{"mode":"simulated","market":"US","language":"en","currency":"USD"}`，`model.mode` 与 `rules_source` 为非空字符串；响应体不含任何凭据类字段名，不提供店铺连接入口 |
+| `GET /api/v1/workbench` | 200；包含 `scope_id`、恰好 8 项 `modules`（顺序 `workspace`、`products`、`ai`、`review`、`listings`、`knowledge`、`lab`、`settings`；仅 `workspace` 与 `settings` 的 `enabled` 为 true）、`todos = {total, items}`（`total` 等于 `items` 长度）、`samples`（普通范围为空，演示范围为本地样例清单）；`total` 为 0 时包含 `empty_state.actions`，同时含 `import` 与 `demo`；支持 `scope_id` 查询参数切换范围，未知范围返回 404 |
+| `GET /api/v1/scopes` | 200；返回可切换的范围列表（普通范围在前），仅用于导航 |
+| `POST /api/v1/demos` | 请求体 `{"name": "<非空字符串>"}`；成功返回 201，包含非空 `demo_id`、独立 `scope_id` 与 `sample_manifest = {files, count}`；同键同体重试返回原摘要，同键改体返回 409 |
+| `POST /api/v1/demos/{demo_id}/reset` | `{"confirm": false}` 返回 200 且 `status=preview` 与 `impact`，不执行重置；`{"confirm": true, "scope_id": "<该实例自己的 scope_id>"}` 执行重置并返回 `status=reset` 与 `impact`；同键同体重试返回原摘要，同键改体返回 409；对普通范围或另一个实例的范围一律返回 403 且不执行任何重置；未知实例返回 404 |
+
+- 演示实例使用独立 `scope_id`，与普通导入和评测运行隔离；重置只清空该实例范围内的数据，实例本身保留；
+- 样例只是本地清单（并在私有卷 `/data/private/demo/<scope_id>/` 下生成样例文件），在导入任务中接入，不写入已审批商品；
+- 待办数不虚构：任务 03 不产生待办，`todos.total` 恒等于 `items` 长度；
+- 表结构由 `apps/api/migrations/versions/0003_workspace_scopes.py` 创建；应用在表缺失时按需补建同样的表。
+
+### 11.2 迁移
+
+```bash
+docker compose exec api sh -lc 'cd /app && alembic upgrade head'
+```
+
+### 11.3 工作台测试
+
+```bash
+# 不需要 Docker 的契约测试
+uv run pytest tests/test_workbench_contract.py -v
+
+# 需要 Docker 的端到端测试（隔离 Compose 项目，注入测试凭据）
+uv run pytest tests/test_workbench_stack.py -v
+```

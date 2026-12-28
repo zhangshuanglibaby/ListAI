@@ -1,3 +1,7 @@
+# ListAI 本地栈：db（pgvector）、api、web 三个服务。
+# 宿主端口只发布到 127.0.0.1；容器内服务监听 0.0.0.0。
+# 端到端测试在此文件之上叠加 tests/compose.test.yaml：撤销宿主端口发布并把默认网络设为 internal。
+# 不使用特权模式、宿主网络、宿主 IPC/PID、额外能力、设备映射或项目外挂载。
 services:
   db:
     image: pgvector/pgvector:pg16
