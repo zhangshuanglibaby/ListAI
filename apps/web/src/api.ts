@@ -141,6 +141,7 @@ export interface WorkbenchPayload {
   todos: TodoList
   samples: string[]
   empty_state?: { actions: string[] }
+  tasks?: TaskSummary
 }
 
 export interface ModelRole {
@@ -703,6 +704,154 @@ export async function createExtraction(
 
 export async function fetchExtractions(): Promise<ApiResult<ExtractionListPayload>> {
   return getJson<ExtractionListPayload>('/api/v1/extractions')
+}
+
+export type TaskStatus =
+  | 'PENDING'
+  | 'RUNNING'
+  | 'WAITING_HUMAN'
+  | 'SUCCEEDED'
+  | 'FAILED'
+  | 'CANCELLED'
+
+export interface TaskItem {
+  task_id: string
+  trace_id: string
+  scope_id?: string
+  product_id?: string
+  operation?: string
+  status: TaskStatus
+  attempt: number
+  max_attempts: number
+  input_revision: number
+  execution_generation: number
+  retryable: boolean
+  failure_category: string | null
+  lease_until: string | null
+  revision: number
+  created_at: string
+  updated_at: string
+}
+
+export interface TaskListPayload {
+  items: TaskItem[]
+  next_cursor: string | null
+}
+
+export interface TaskEnqueued {
+  task_id: string
+  trace_id: string
+  status: string
+  operation: string
+  product_id: string
+  input_revision: number
+  task_url: string
+  events_url: string
+}
+
+export interface TaskSummary {
+  failed: number
+  active: number
+  total: number
+  failed_url: string
+}
+
+export interface TaskEvent {
+  id: number
+  type: string
+  revision: number
+  trace_id: string
+  task_id: string
+  payload: Record<string, unknown>
+}
+
+export async function enqueueProfileCheck(params: {
+  productId: string
+  expectedRevision: number
+  csrfToken: string
+  scopeId?: string | null
+  note?: string | null
+}): Promise<ApiResult<TaskEnqueued>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    operation: 'profile_check',
+    expected_revision: params.expectedRevision,
+  }
+  if (params.note) {
+    body.note = params.note
+  }
+  return postJson<TaskEnqueued>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/tasks${query}`,
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function fetchTasks(params: {
+  scopeId?: string | null
+  status?: string | null
+  productId?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<TaskListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    status: params.status ?? null,
+    product_id: params.productId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<TaskListPayload>(`/api/v1/tasks${query}`)
+}
+
+export async function fetchTask(
+  taskId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<TaskItem>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<TaskItem>(`/api/v1/tasks/${encodeURIComponent(taskId)}${query}`)
+}
+
+export async function retryTask(
+  taskId: string,
+  expectedRevision: number,
+  csrfToken: string,
+  scopeId?: string | null,
+): Promise<ApiResult<TaskItem>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return postJson<TaskItem>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/retry${query}`,
+    { expected_revision: expectedRevision },
+    csrfToken,
+  )
+}
+
+export async function cancelTask(
+  taskId: string,
+  csrfToken: string,
+  scopeId?: string | null,
+): Promise<ApiResult<TaskItem>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return postJson<TaskItem>(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/cancel${query}`,
+    {},
+    csrfToken,
+  )
+}
+
+// 事件流只读取已持久化的事件；断线后先取最新任务快照，再由客户端重连。
+export function openTaskEvents(
+  taskId: string,
+  scopeId?: string | null,
+): EventSource | null {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  if (typeof EventSource === 'undefined') {
+    return null
+  }
+  return new EventSource(
+    `/api/v1/tasks/${encodeURIComponent(taskId)}/events${query}`,
+    { withCredentials: true },
+  )
 }
 
 export async function fetchAssetContent(

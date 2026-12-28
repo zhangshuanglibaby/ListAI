@@ -19,4 +19,5 @@ RUN mkdir -p /data/private
 
 EXPOSE 8000
 
-CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000"]
+# 单服务入口：uvicorn 提供 API，同时以独立子进程运行 python -m app.worker
+CMD ["python", "-m", "app.serve"]

@@ -354,3 +354,58 @@ docker compose exec api sh -lc 'cd /app && alembic upgrade head'
 # 不需要 Docker 的契约测试（使用 SDK 替身，不发起任何真实或付费调用）
 uv run pytest tests/test_model_modes_contract.py -v
 ```
+
+## 14. 提交单款档案检查并恢复失效任务（任务 20）
+
+从商品详情提交一次档案检查：入队请求只返回已受理、任务与追踪标识，检查由独立 Worker 进程完成并回报状态。
+
+### 14.1 迁移与进程
+
+任务、事件与诊断表由 apps/api/migrations/versions/0008_tasks.py 创建；应用在表缺失时按需补建。
+
+    docker compose exec api sh -lc 'cd /app && alembic upgrade head'
+
+Worker 是独立进程，不在入队请求内执行检查。compose 中只有 `api` 一个服务构建自 apps/api，
+Worker 由该容器内的独立子进程执行（`app.serve` 拉起 `python -m app.worker`，与 API 进程各自持有数据库连接）：
+
+    # 容器内：随 api 服务自动启动，无需第二个服务
+    docker compose up -d --build api
+
+    # 需要人工控制时关闭自动拉起，再单独启动 Worker 子进程
+    LISTAI_WORKER_ENABLED=0 docker compose up -d --build api
+    docker compose exec api python -m app.worker
+
+    # 本地开发（不进容器）
+    cd apps/api && uv run --project ../.. python -m app.worker
+
+档案检查是纯规则检查，不调用任何模型，不产生费用。
+
+### 14.2 接口契约
+
+除登录与 /api/v1/health 外，以下接口都要求同源 admin 会话；写请求必须携带 Origin、X-CSRF-Token 与 Idempotency-Key。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| POST /api/v1/products/{product_id}/tasks | 请求体 operation=profile_check、expected_revision、可选 note 与 scope_id；成功返回 202，包含 task_id、trace_id、status=PENDING、operation、product_id、input_revision、task_url 与 events_url；同键同体返回原结果且不产生第二个任务，同键改体返回 409（IDEMPOTENCY_CONFLICT）；修订不一致返回 409（STALE_REVISION）且不入队；商品已归档返回 422（PRODUCT_ARCHIVED）；商品不存在或不属于当前范围返回 404（PRODUCT_NOT_FOUND） |
+| GET /api/v1/tasks | 支持 scope_id、status、product_id、cursor 与 limit（默认 20，最大 100，超过返回 422）；返回 items 与 next_cursor，只包含请求范围内的任务 |
+| GET /api/v1/tasks/{task_id} | 返回任务对象，含 attempt（从 1 开始）、max_attempts（3）、input_revision、execution_generation、retryable、failure_category、lease_until、created_at 与 updated_at；不存在或不属于当前范围返回 404（TASK_NOT_FOUND） |
+| GET /api/v1/tasks/{task_id}/events | 返回 text/event-stream；终态任务立即返回全部历史事件并关闭连接；带 Last-Event-ID 重连只补发该 id 之后的事件，不产生新的执行尝试 |
+| POST /api/v1/tasks/{task_id}/retry | 只允许重试可重试的失败任务；其他状态返回 409（TASK_NOT_RETRYABLE），任务不存在返回 404；重试只增加该任务的尝试次数与领取代次 |
+| POST /api/v1/tasks/{task_id}/cancel | 已处于终态的任务返回 409（TASK_NOT_CANCELLABLE）；取消成功后状态为 CANCELLED，被取消的任务不再写回结果 |
+
+- 领取任务使用 PostgreSQL 短事务行锁并跳过已锁任务，领取后立即提交，检查在锁外进行；
+- Worker 维护心跳（5 秒）与租约（30 秒）；写回要求任务仍在运行、领取代次匹配、租约持有者匹配、输入修订未变且任务未被取消；
+- 失去租约的迟到结果只留作诊断（task_diagnostics），不推进业务状态，也不覆盖新的人工确认；
+- 过期运行中任务按预算回收重新入队；技术故障最多额外重试 2 次（共 3 次尝试）；
+- 演示实例存在进行中任务时拒绝重置（POST /api/v1/demos/{demo_id}/reset 返回 409，code 为 DEMO_HAS_ACTIVE_TASK）；
+- 任务详情、事件与日志不包含口令、密钥、Cookie、磁盘路径或完整报价。
+
+### 14.3 页面行为
+
+工作台面板显示失败计数并可切换到筛选后的失败任务列表；任务详情展示排队、运行、成功、失败、取消与重试条件，
+每个状态都有文字原因与下一步，不只靠颜色；断线后先取最新任务快照再重连，不把断线显示为处理失败。
+
+### 14.4 任务测试
+
+    # 不需要 Docker 的契约测试
+    uv run pytest tests/test_task_contract.py -v
