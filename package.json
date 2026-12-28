@@ -2,7 +2,7 @@
   "name": "listai",
   "version": "0.1.0",
   "private": true,
-  "description": "ListAI 本地启动与运行状态检查（任务 01）",
+  "description": "ListAI 本地启动与 admin 会话（任务 01–02）",
   "scripts": {
     "dev:web": "pnpm --filter @listai/web dev",
     "build:web": "pnpm --filter @listai/web build",
@@ -12,6 +12,8 @@
     "compose:down": "docker compose down",
     "test:unit": "uv run pytest tests/test_health_and_diagnostics.py -v",
     "test:integration": "uv run pytest tests/test_bootstrap_stack.py -v",
+    "test:session": "uv run pytest tests/test_session_contract.py -v",
+    "test:session:integration": "uv run pytest tests/test_session_stack.py -v",
     "test": "uv run pytest tests -v"
   }
 }
