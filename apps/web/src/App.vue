@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
+import AssistantPanel from './AssistantPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ProductImagePanel from './ProductImagePanel.vue'
 import AttributeDraftPanel from './AttributeDraftPanel.vue'
@@ -201,6 +202,14 @@ const STATUS_LABEL: Record<ServiceState, string> = {
 
 const currentScope = computed<ScopeItem | null>(() => workbench.value?.scope ?? null)
 const currentScopeId = computed<string>(() => workbench.value?.scope_id ?? '')
+// 助手上下文来自当前页面选择；每次提问由请求携带，服务端重新判定权限与范围。
+const assistantProductId = computed<string>(
+  () => productDetail.value?.product_id ?? selectedProductIds.value[0] ?? '',
+)
+const assistantProductRevision = computed<number | null>(
+  () => productDetail.value?.revision ?? null,
+)
+const assistantCsrfToken = computed<string>(() => session.value?.csrf_token ?? '')
 const activeModuleItem = computed<ModuleItem | null>(
   () => modules.value.find((item) => item.key === activeModule.value) ?? null,
 )
@@ -2144,12 +2153,15 @@ onMounted(() => {
           </section>
         </template>
 
-        <section v-if="assistantOpen" class="card assistant" data-testid="assistant-panel">
-          <span class="label">助手入口</span>
-          <p class="message">助手仅查询和提议；当前任务未启用助手能力，不会生成任何结论。</p>
-          <p class="meta">当前范围：{{ currentScope?.name ?? '未选择' }}</p>
-          <button type="button" @click="toggleAssistant">收起助手</button>
-        </section>
+        <AssistantPanel
+          v-if="assistantOpen"
+          :scope-id="currentScopeId"
+          :scope-name="currentScope?.name ?? ''"
+          :selected-product-id="assistantProductId"
+          :selected-product-revision="assistantProductRevision"
+          :csrf-token="assistantCsrfToken"
+          @close="toggleAssistant"
+        />
       </section>
     </div>
   </main>

@@ -302,6 +302,43 @@ button:disabled {
 
 .assistant {
   border-style: dashed;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.assistant-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+.assistant-context,
+.assistant-form,
+.assistant-result,
+.assistant-cards {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.assistant-form label {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+
+.assistant-context-actions {
+  display: flex;
+  gap: 8px;
+}
+
+.assistant-card {
+  padding: 10px 12px;
+  border: 1px solid #e5e7eb;
+  border-radius: 6px;
+  background: #fff;
 }
 
 .supplier-form {
