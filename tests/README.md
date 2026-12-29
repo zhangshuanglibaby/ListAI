@@ -309,3 +309,41 @@ uv run pytest tests/test_sku_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 的部分唯一索引与迁移；
 `skus` 表由 `apps/api/migrations/versions/0009_skus.py` 创建。
+
+
+## 17. 报价表解析与映射模板契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_import_mapping_contract.py -v
+```
+
+用内存替身替换会话、工作台、供应商、资料与导入存储，按任务 11 的接口契约逐条断言：
+
+- `POST /api/v1/imports/preview` 返回 200，含 `preview_id`、`revision`、`supplier_id`、`asset_id`、`mode`、
+  64 位小写十六进制 `header_fingerprint`、`sheets`（按工作簿顺序，每项含 `name`、`header_row=1`、`headers`、
+  `sample_rows`）、`pending_items`、`mapping_suggestions` 与 `template`；
+  数字单元格返回数字、文本返回字符串、空单元格返回 `null`，公式单元格返回以 `=` 开头的原始公式文本；
+- 规则字典命中的列 `decision=rule` 且未确认；「价格」判为 `ambiguous` 且 `target_field=null`，
+  并产生 `AMBIGUOUS_HEADER`；字典外表头一律 `unrecognized`；请求 `mapping` 显式给出的列为 `manual` 且已确认；
+  已确认模板覆盖的列为 `template` 且已确认；
+- 用非标准中文表头（商家编码、供货价）完成人工映射、保存模板并再次预览复用：
+  `template.applied=true`、模板列 `decision=template`；换用另一个供应商时 `applied=false` 且 `template_id=null`；
+- 改名、增列、缺列后 `template.applied=false`，任何列都不得出现 `decision=template`，
+  并分别给出 `renamed_columns`、`added_columns`、`missing_columns`；
+- 采购价来源列「拿货价」映射到其他字段，或其他列映射到 `supplier_purchase_price`，返回 422
+  （`code=INVALID_PRICE_MAPPING` 且 `field_errors` 指向该列）；
+- 两个不同列映射到同一标准字段（含同一工作表内重复表头共用一个映射键的情形）返回 422
+  （`code=DUPLICATE_MAPPING`），预览与保存两条路径都不放行，保存不得写入任何模板；
+- `mapping` 中出现工作簿里不存在的原始表头返回 422（`code=UNKNOWN_HEADER`）；
+- 关键列 `supplier_sku_code` 与 `supplier_purchase_price` 缺任一列时保存返回 422（`code=MISSING_KEY_COLUMN`），
+  且不写入或修改任何模板；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果，相同键但请求体不同返回 409
+  （`code=IDEMPOTENCY_CONFLICT`）；供应商或资料不属于当前范围返回 404（`SUPPLIER_NOT_FOUND` / `ASSET_NOT_FOUND`）；
+- 映射阶段前后 `GET /api/v1/products` 不变，不创建任何正式商品。
+
+前端面板（`apps/web/src/ImportMappingPanel.vue`）在同一接口上展示原始表头、样例行、规则建议、
+匹配方式与确认状态，并允许逐列做出人工决定；前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`import_previews` 与 `mapping_templates`
+表由 `apps/api/migrations/versions/0010_import_mapping.py` 创建。
