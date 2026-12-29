@@ -1412,3 +1412,169 @@ export async function putAttributeDraft(params: {
     }
   }
 }
+
+// 全局助手（任务 38）：只读查询、受控卡片与已存事件流。
+export interface AssistantContext {
+  selected_product_id?: string
+  selected_sku_id?: string
+  listing_version_id?: string
+  task_id?: string
+}
+
+export interface AssistantListCardItem {
+  product_id: string
+  name: string
+  internal_code: string
+  archive_status: string
+}
+
+export interface AssistantCard {
+  card_type: 'product_list' | 'product_detail'
+  resource_id: string
+  revision: number
+  source_tool: 'search_products' | 'get_product_detail'
+  trace_id: string
+  payload:
+    | { items: AssistantListCardItem[]; next_cursor: string | null }
+    | {
+        product_id: string
+        name: string
+        internal_code: string
+        archive_status: string
+        revision: number
+      }
+}
+
+export interface AssistantToolCall {
+  tool_name: string
+  permission_verdict: string
+  result_summary: string
+  error_code: string | null
+}
+
+export interface AssistantTurn {
+  turn_id: string
+  conversation_id: string
+  question: string
+  context: AssistantContext
+  mode: string
+  role: string
+  sample_id: string
+  status: 'queued' | 'running' | 'completed' | 'failed' | 'stopped'
+  stop_reason: string
+  answer_text: string
+  cards: AssistantCard[]
+  tool_calls: AssistantToolCall[]
+  trace: Record<string, unknown>[]
+  tool_call_count: number
+  model_call_count: number
+  elapsed_ms: number
+  cost_state: string
+  revision: number
+  trace_id: string
+  created_at: string
+  updated_at: string
+}
+
+export interface AssistantTurnAccepted {
+  conversation_id: string
+  turn_id: string
+  trace_id: string
+  status: string
+  turn_url: string
+  events_url: string
+}
+
+export type AssistantTurnOutcome =
+  | { ok: true; data: AssistantTurnAccepted }
+  | { ok: false; status: number; code: string; message: string; options: string[] }
+
+export interface AssistantEvent {
+  id: number
+  type: 'answer_delta' | 'card_ready' | 'completed' | 'failed'
+  revision: number
+  trace_id: string
+  turn_id: string
+  payload: Record<string, unknown>
+}
+
+export async function createAssistantTurn(
+  body: {
+    question: string
+    sample_id: string
+    mode: 'replay'
+    context: AssistantContext
+    scope_id?: string | null
+  },
+  csrfToken: string,
+): Promise<AssistantTurnOutcome> {
+  try {
+    const response = await fetch('/api/v1/assistant/turns', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as AssistantTurnAccepted }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '助手查询失败，请重试。',
+      options: Array.isArray(payload?.options) ? (payload.options as string[]) : [],
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      options: [],
+    }
+  }
+}
+
+export async function fetchAssistantTurn(
+  turnId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<AssistantTurn>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<AssistantTurn>(
+    `/api/v1/assistant/turns/${encodeURIComponent(turnId)}${query}`,
+  )
+}
+
+export function openAssistantEvents(
+  turnId: string,
+  scopeId?: string | null,
+  lastEventId?: number,
+): EventSource | null {
+  if (typeof EventSource === 'undefined') {
+    return null
+  }
+  const query = buildQuery({
+    scope_id: scopeId ?? null,
+    last_event_id: lastEventId && lastEventId > 0 ? lastEventId : null,
+  })
+  return new EventSource(
+    `/api/v1/assistant/turns/${encodeURIComponent(turnId)}/events${query}`,
+    { withCredentials: true },
+  )
+}

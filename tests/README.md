@@ -481,3 +481,23 @@ uv run pytest tests/test_attribute_drafts_contract.py -v
 前端面板（`apps/web/src/AttributeDraftPanel.vue`）在同一接口上展示模板版本、固定字段与动态属性分区、口径、单位与必填标记，缺失项定位到具体字段并明确标注草稿；单位不预设默认值，也不改写历史输入；前端类型检查按第 5 节执行。
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`attribute_drafts` 表由 `apps/api/migrations/versions/0013_attribute_drafts.py` 创建。
+
+## 22. 全局助手查询契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_assistant_contract.py -v
+```
+
+用内存替身替换会话、工作台、商品与助手持久化，运行真实的 `app/assistant.py` 执行、工具校验、回放计划、预算与事件生成逻辑，逐条断言任务 38 的接口契约：
+
+- `POST /api/v1/assistant/turns` 返回 202 与非空 `conversation_id`、`turn_id`、`trace_id`、`turn_url`、`events_url`、`status=queued`；必须带 `Idempotency-Key`、同源会话与 `X-CSRF-Token`；同键同体重试返回同一 `turn_id`，同键改体返回 409；
+- `Doubao-Seed-Evolving` 角色绑定；未知回放样本返回 409（`code=REPLAY_MISS`，`options` 含 `reselect_sample` 与 `stop`），未授权 `mode=live` 返回 403（`code=LIVE_NOT_AUTHORIZED`），均不生成答复或卡片；显式授权后的 live 真实调用官方 SDK 客户端并标记 `mode=live`、`cost_state=live`、`model_call_count=1`；
+- 同名样本先检索并返回来自真实工具的 `product_list` 卡片，要求澄清且无详情卡片；详情样本按当前请求的 `context.selected_product_id` 返回 `product_detail` 卡片与商品/修订说明，切换选择不带旧建议；空结果、越界 ID 与工具失败均无成功卡片并给出文字原因与下一步；指令性商品文字只作资料，不出现任何写操作断言；重复无进展样本提前停止，`stop_reason=no_progress`；
+- `GET /api/v1/assistant/turns/{turn_id}` 返回全部必填字段；重复读取不重复调用模型（`model_call_count` 与 `answer_text` 不变）；不存在或跨范围返回 404（`code=TURN_NOT_FOUND`）且不含商品事实；
+- `GET /api/v1/assistant/turns/{turn_id}/events` 返回 `text/event-stream`，事件 id 递增且含 `answer_delta`、`card_ready`、`completed`；带 `Last-Event-ID` 重连只补发其后事件；未登录 401、跨范围 404；
+- 只读边界：仅 `search_products` 与 `get_product_detail` 可用，写工具、非法参数、非法游标、越条数结果均被拒；预算与费用计数真实累加；脱敏 Trace 不含凭据或隐藏推理。
+
+前端面板（`apps/web/src/AssistantPanel.vue`）展示当前选择、版本与来源，可清除上下文，仅渲染受控卡片组件；每轮开始清空流式文本并按事件 id 去重，终态事件到达后主动关闭连接，避免答复重复与正常结束误报断线；断线时显示文字原因并提供「读取已存回复」，不重复提交模型请求。前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移、浏览器流式渲染；`assistant_turns` 与 `assistant_turn_events` 表由 `apps/api/migrations/versions/0014_assistant_turns.py` 创建。

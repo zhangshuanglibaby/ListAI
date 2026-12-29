@@ -62,6 +62,12 @@
   （必须带 Idempotency-Key；供货变动只追加修订，库存未知与为零分开）；
 - GET    /api/v1/supplier-skus/{supplier_sku_id}/offer-revisions：按修订升序返回全部供货修订历史。
 
+任务 38 的全局助手接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/assistant/turns：受理一轮只读商品查询（Doubao-Seed-Evolving 角色，
+  必须带 Idempotency-Key；回放样本未命中返回 REPLAY_MISS，未授权 live 返回 LIVE_NOT_AUTHORIZED）；
+- GET    /api/v1/assistant/turns/{turn_id}：按范围读取已保存的轮次快照；
+- GET    /api/v1/assistant/turns/{turn_id}/events：按范围补发已存 SSE 事件，不重复调用模型。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -79,6 +85,7 @@ from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
 from . import (
+    assistant,
     assets,
     attributes,
     extractions,
@@ -298,6 +305,17 @@ DRAFT_NOT_FOUND_ERROR = {
 }
 VALIDATION_FAILED_CODE = "VALIDATION_FAILED"
 TEMPLATE_VERSION_CONFLICT_CODE = "TEMPLATE_VERSION_CONFLICT"
+
+# --- 全局助手（任务 38） -----------------------------------------------
+
+ASSISTANT_PATH = "/api/v1/assistant/turns"
+ASSISTANT_CREATE_NAMESPACE = "assistant-turns:create"
+ASSISTANT_ROLE = assistant.ASSISTANT_ROLE
+ASSISTANT_TURN_NOT_FOUND_ERROR = {"code": "TURN_NOT_FOUND", "message": "指定的助手轮次不存在"}
+ASSISTANT_EVENTS_INVALID_ID_ERROR = {
+    "code": "INVALID_LAST_EVENT_ID",
+    "message": "Last-Event-ID 必须是非负整数字符串",
+}
 
 # 设置页只展示固定的模拟站点、模型模式与规则来源；不收集任何店铺凭据。
 SETTINGS_PAYLOAD: dict[str, Any] = {
@@ -547,6 +565,18 @@ class AttributeDraftPutRequest(BaseModel):
     template_version: str
     expected_revision: int | None = None
     values: list[Any] = []
+    scope_id: str | None = None
+
+
+class AssistantTurnRequest(BaseModel):
+    """助手轮次请求体；上下文只用于定位，权限与范围由后端重新判定。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: str
+    sample_id: str
+    mode: str
+    context: dict[str, Any] | None = None
     scope_id: str | None = None
 
 
@@ -4015,3 +4045,205 @@ def read_attribute_draft_endpoint(
     if record is None:
         return _json(DRAFT_NOT_FOUND_ERROR, 404)
     return _json(record.to_payload(), 200)
+
+
+# --- 全局助手（任务 38） -----------------------------------------------
+
+
+def _assistant_scope(scope_id: str | None) -> str:
+    """助手请求的范围：省略时使用当前范围，读取与事件按此过滤。"""
+    return _product_scope(scope_id)
+
+
+def _assistant_sse_frame(event: dict[str, Any]) -> bytes:
+    """把一条助手事件编码为 SSE 帧；data 只带最小公开载荷。"""
+    public = {
+        "id": int(event["id"]),
+        "type": str(event["type"]),
+        "revision": int(event["revision"]),
+        "trace_id": str(event["trace_id"]),
+        "turn_id": str(event["turn_id"]),
+        "payload": event["payload"],
+    }
+    data = json.dumps(public, ensure_ascii=False, sort_keys=True)
+    return (
+        f"id: {public['id']}\nevent: {public['type']}\ndata: {data}\n\n"
+    ).encode("utf-8")
+
+
+@app.post(ASSISTANT_PATH)
+def create_assistant_turn_endpoint(
+    payload: AssistantTurnRequest, request: Request
+) -> Response:
+    """受理一轮助手查询；回放只匹配内置样本，live 缺授权直接拒绝，均不联网。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    error = _authorize_write(request, _token_digest)
+    if error is not None:
+        return error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    question = (payload.question or "").strip()
+    sample_id = (payload.sample_id or "").strip()
+    mode = (payload.mode or "").strip()
+    if (
+        not question
+        or len(question) > assistant.MAX_QUESTION_LENGTH
+        or not sample_id
+        or len(sample_id) > assistant.MAX_SAMPLE_LENGTH
+        or mode not in assistant.VALID_MODES
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    if mode == assistant.LIVE_MODE and not assistant.live_authorized():
+        return _json(
+            {
+                "code": assistant.LIVE_NOT_AUTHORIZED_CODE,
+                "message": "实时模型调用未获得明确的数据范围与费用预算授权",
+            },
+            403,
+        )
+
+    try:
+        sample_id = assistant.validate_sample(sample_id)
+        context = assistant.validate_context(payload.context or {})
+    except assistant.ReplayMissError as exc:
+        return _json(
+            {
+                "code": assistant.REPLAY_MISS_CODE,
+                "message": "没有匹配的回放样本，请更换样本或停止",
+                "options": list(exc.options),
+            },
+            409,
+        )
+    except (assistant.ToolParamError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _assistant_scope(payload.scope_id)
+    canonical: dict[str, Any] = {
+        "question": question,
+        "sample_id": sample_id,
+        "mode": mode,
+        "context": context,
+        "scope_id": scope_value,
+    }
+    fingerprint = _fingerprint(ASSISTANT_CREATE_NAMESPACE, canonical)
+
+    def accepted_body(turn_id: str, conversation_id: str, trace_id: str) -> dict[str, Any]:
+        return {
+            "conversation_id": conversation_id,
+            "turn_id": turn_id,
+            "trace_id": trace_id,
+            "status": assistant.STATUS_QUEUED,
+            "turn_url": f"{ASSISTANT_PATH}/{turn_id}",
+            "events_url": f"{ASSISTANT_PATH}/{turn_id}/events",
+        }
+
+    try:
+        record, replayed = assistant.create_turn(
+            scope_id=scope_value,
+            question=question,
+            sample_id=sample_id,
+            context=context,
+            mode=mode,
+            idem_namespace=ASSISTANT_CREATE_NAMESPACE,
+            idem_key=idem_key,
+            fingerprint=fingerprint,
+            accepted_body_builder=accepted_body,
+        )
+    except assistant.IdempotencyConflictError:
+        return _json(CONFLICT_ERROR, 409)
+    except assistant.AssistantStoreError:
+        LOGGER.error("assistant turn creation failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    body = accepted_body(record.turn_id, record.conversation_id, record.trace_id)
+    if replayed:
+        return _json(body, 202)
+
+    try:
+        assistant.execute_turn(record, product_store=products)
+    except assistant.LiveNotAuthorizedError:
+        return _json(
+            {
+                "code": assistant.LIVE_NOT_AUTHORIZED_CODE,
+                "message": "实时模型调用未获得明确的数据范围与费用预算授权",
+            },
+            403,
+        )
+    except assistant.AssistantStoreError:
+        LOGGER.error("assistant turn execution failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    return _json(body, 202)
+
+
+@app.get(ASSISTANT_PATH + "/{turn_id}")
+def read_assistant_turn_endpoint(
+    turn_id: str,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按范围读取已保存的轮次快照；终态轮次只读，不重复调用模型。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _assistant_scope(scope_id)
+    try:
+        record = assistant.get_turn(scope_value, turn_id)
+    except assistant.AssistantStoreError:
+        LOGGER.error("assistant turn lookup failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(ASSISTANT_TURN_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+@app.get(ASSISTANT_PATH + "/{turn_id}/events")
+def read_assistant_turn_events_endpoint(
+    turn_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    last_event_id: str | None = None,
+) -> Response:
+    """按范围补发已存事件；带 Last-Event-ID 只补发其后事件，不重新执行模型。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _assistant_scope(scope_id)
+    try:
+        record = assistant.get_turn(scope_value, turn_id)
+    except assistant.AssistantStoreError:
+        LOGGER.error("assistant turn lookup failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(ASSISTANT_TURN_NOT_FOUND_ERROR, 404)
+
+    cursor = request.headers.get("Last-Event-ID")
+    if cursor is None or cursor == "":
+        cursor = last_event_id
+    after_id = 0
+    if cursor is not None and cursor != "":
+        if not (cursor.isascii() and cursor.isdigit()):
+            return _json(ASSISTANT_EVENTS_INVALID_ID_ERROR, 400)
+        after_id = int(cursor)
+
+    def _stream() -> Iterator[bytes]:
+        try:
+            events = assistant.list_events(turn_id, after_id)
+            for event in events:
+                yield _assistant_sse_frame(event)
+        except assistant.AssistantStoreError:
+            return
+
+    return StreamingResponse(
+        _stream(),
+        media_type="text/event-stream",
+        headers={
+            "Cache-Control": "no-store",
+            "X-Accel-Buffering": "no",
+        },
+    )
