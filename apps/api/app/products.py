@@ -284,6 +284,25 @@ def get_product(scope_id: str, product_id: str) -> ProductRecord | None:
     return _row_to_record(row)
 
 
+def get_product_scope(product_id: str) -> str | None:
+    """按身份查找商品所属范围；不存在返回 None。
+
+    商品身份全局唯一。商品下的 SKU 登记需要按身份解析商品：请求范围里查不到
+    商品时，仍要能判断该商品属于哪个范围；SKU 自身的读取与写入仍按请求范围过滤。
+    """
+    candidate = (product_id or "").strip()
+    if not candidate:
+        return None
+    with _connection(write=False) as connection:
+        row = connection.execute(
+            text("SELECT scope_id FROM products WHERE product_id = :product_id"),
+            {"product_id": candidate},
+        ).first()
+    if row is None:
+        return None
+    return str(row[0])
+
+
 def list_products(
     scope_id: str,
     archive_status: str | None = None,

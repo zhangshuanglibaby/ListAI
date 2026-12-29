@@ -537,6 +537,51 @@ export async function archiveProduct(
   )
 }
 
+
+export interface SkuOption {
+  name: 'Color' | 'Size'
+  value: string
+}
+
+export interface Sku {
+  sku_id: string
+  product_id: string
+  scope_id: string
+  internal_code: string
+  external_code: string | null
+  options: SkuOption[]
+  status: 'ACTIVE' | 'ARCHIVED'
+  registration_basis: string
+  revision: number
+  created_at: string
+  updated_at: string
+}
+
+export interface SkuListPayload {
+  items: Sku[]
+  next_cursor: string | null
+}
+
+// 只读取已登记的实际规格；服务端不按选项笛卡尔积补建组合，
+// 因此未提供的组合不会出现在列表里，也不表示为零库存。
+export async function fetchSkus(params: {
+  productId: string
+  scopeId?: string | null
+  status?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<SkuListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    status: params.status ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<SkuListPayload>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/skus${query}`,
+  )
+}
+
 export type AssetPurpose = 'import_source' | 'test_set'
 
 export interface Asset {
