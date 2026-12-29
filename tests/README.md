@@ -699,3 +699,47 @@ uv run pytest tests/test_hybrid_retrieval_contract.py -v
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 的 pgvector 精确检索、迁移与索引切换事务；
 `knowledge_embedding_indexes` 与 `knowledge_chunk_embeddings` 两张表由
 `apps/api/migrations/versions/0017_knowledge_embeddings.py` 创建。
+
+## 28. 按证据回答规则问题并核查引用契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_cited_answers_contract.py -v
+```
+
+用内存替身替换会话、工作台幂等记录与知识存储（片段切分复用 `app/knowledge.py`，
+检索载荷复用 `app/retrieval.py`，引用核查、证据解析、拒答判定与回放夹具直接复用
+`app/cited_answers.py` 的真实实现），逐条断言任务 37 的验收要求：
+
+- `POST /api/v1/knowledge/answers` 要求同源 admin 会话；写请求缺少 CSRF 返回 403、
+  缺少 `Idempotency-Key` 返回 400；问题为空、样本为空或问题超过 200 字符返回 422；
+  `mode=live` 返回 403（`code=LIVE_NOT_AUTHORIZED`），不发起任何调用；
+- 回答只使用本次可见候选：不可见版本、跨范围与跨授权范围的片段都不能作为证据；
+  历史复盘必须显式给出 `snapshot_version_id`，未知快照返回 404（`code=SNAPSHOT_NOT_FOUND`）；
+- 引用元数据由后端解析：证据里的 `document_id`、`version_id`、`parent_section`、`rule_number`、
+  `source_type` 与原文全部取自后端片段记录，模型输出中的元数据不被采信；
+- 主张与引用必须对应：来源类型（`CITATION_ATTRIBUTION_MISMATCH`）、规则编号
+  （`CITATION_RULE_MISMATCH`）、引用原文（`CITATION_QUOTE_NOT_FOUND`）、支持词
+  （`CITATION_UNSUPPORTED`）与可见性（`CITATION_NOT_VISIBLE`）逐条核对；
+  无效引用只进入 `rejected_citations`，`evidence` 中绝不出现；
+- 完整问题回放（`devflow-answer-complete`）：`status=answered`，逐条展开片段、章节与版本，
+  并解释 Shopify Price 留空默认 0.00（平台快照）与内部必须确认美元售价（企业规范）的不同来源；
+- 缺内部依据回放（`devflow-answer-missing-internal`）：关键依据缺失时 `status=refused`、
+  `answer_text` 为拒答提示，缺口列在 `gaps`，不可见片段不作为证据；
+- 局部缺失（`devflow-answer-injection`）：`status=partial`，只回答可证实部分；
+  文档中的操作指令进入 `ignored_document_instructions` 并以
+  `CITATION_INSTRUCTION_IGNORED` 被拒，不作为证据也不被执行；
+- 伪造引用回放（`devflow-answer-forged`）：不可见标识、归因错误与伪造原文三类引用全部被拒，
+  `evidence` 为空且拒答；
+- 无答案问题回放（`devflow-answer-no-answer`）：`status=refused` 且缺口可见；
+- 价格推断回放（`devflow-answer-price-inference`）：断言某款实际售价的主张以
+  `PRODUCT_PRICE_INFERENCE_FORBIDDEN` 被拒，响应中不出现任何具体售价；
+- 回放未命中：`status=replay_miss`、`code=REPLAY_MISS`、`options` 含 `reselect_sample` 与 `stop`，
+  `answer_text` 为 null 且 `claims`/`evidence` 为空，不编造模型回答；本次检索结果仍随
+  `retrieval` 返回，可查看候选、命中原因与父章节；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果，相同键但请求体不同返回 409
+  （`code=IDEMPOTENCY_CONFLICT`）；响应体任何层级都不出现 password、secret、token、cookie、
+  api_key、access_key、credential、authorization 这类键名。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 读取与迁移；本接口不写入任何业务表，
+只使用既有的幂等记录表保存首次响应摘要。
