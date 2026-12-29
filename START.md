@@ -440,3 +440,43 @@ Worker 由该容器内的独立子进程执行（`app.serve` 拉起 `python -m a
     uv run pytest tests/test_keyword_retrieval_contract.py -v
 
 检索只读取任务 34 已有的三张知识表，不新增任何表。
+
+## 16. 双语向量检索与 RRF 融合（任务 36）
+
+在检索调试页比较关键词、向量与混合召回，查看同一问题的各路排名、融合得分与降级原因；检索只读，
+不改写任何业务数据。
+
+### 16.1 接口契约
+
+除登录与 /api/v1/health 外，以下接口都要求同源 admin 会话；写请求必须携带 Origin、X-CSRF-Token 与 Idempotency-Key。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| GET /api/v1/retrieval/hybrid | 查询参数 q（必填）、scope_id、access_scope、platform、market、category、snapshot_version_id、vector_source（preset/stored/live）、model_id、preprocessing_version；返回 question、expanded_terms、filters、mode、hybrid_succeeded、degradation、keyword、vector、fusion、final 与 notices |
+| POST /api/v1/documents/{document_id}/embedding-indexes | 为一个版本重建向量索引（向量来自离线预置匹配向量）；任何向量未通过维度、有限值或距离校验时整批拒绝，返回 422（code=EMBEDDING_VECTOR_INVALID） |
+| POST /api/v1/documents/{document_id}/embedding-indexes/{index_id}/verify | 验证维度、有限值、距离、片段覆盖与内容摘要；不通过返回 409（code=EMBEDDING_INDEX_NOT_VERIFIED）且索引标记为 failed |
+| POST /api/v1/documents/{document_id}/embedding-indexes/{index_id}/activate | 只有已验证且与当前内容一致的索引才能原子切换；否则返回 409 |
+
+- 向量按 Doubao-Embedding-Vision 角色适配 1024 维 pgvector 精确检索，不建立也不使用近似索引；
+- 内容摘要、模型或预处理版本任一变化时，旧索引不再参与检索，必须先重建并验证再切换；
+- 两路都先过滤范围、授权范围、有效版本、平台、市场与类目，各取至多十条；按片段身份去重，
+  RRF 从排名 1 起累加 1 / (60 + rank)，响应记录平滑参数与并列顺序；
+- 保留融合前八条，最终选三至五条，可用证据不足三条时全部保留；按需补父章节；重排默认关闭；
+- 离线只使用预置匹配向量；没有查询向量时明确退化为关键词（mode=keyword_only、hybrid_succeeded=false）；
+  vector_source=live 返回 403（code=VECTOR_LIVE_NOT_AUTHORIZED），不发起任何调用。
+
+### 16.2 迁移
+
+向量索引与片段向量表由 apps/api/migrations/versions/0017_knowledge_embeddings.py 创建；应用在表缺失时按需补建。
+
+    docker compose exec api sh -lc 'cd /app && alembic upgrade head'
+
+### 16.3 页面行为
+
+检索调试页可切换「关键词检索」与「混合检索」，展示各路排名、距离、融合得分、并列顺序、
+降级原因与最终证据；重排保持关闭。
+
+### 16.4 混合检索测试
+
+    # 不需要 Docker 的契约测试
+    uv run pytest tests/test_hybrid_retrieval_contract.py -v
