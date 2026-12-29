@@ -5,6 +5,7 @@ import AssistantPanel from './AssistantPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ProductImagePanel from './ProductImagePanel.vue'
 import AttributeDraftPanel from './AttributeDraftPanel.vue'
+import ListingPanel from './ListingPanel.vue'
 import SupplierLinksPanel from './SupplierLinksPanel.vue'
 import {
   archiveProduct,
@@ -1031,6 +1032,14 @@ function skuStatusLabel(status: string): string {
   return status === 'ARCHIVED' ? '已归档' : '在册'
 }
 
+// 当前在册 SKU 的标识集合：新增或归档 SKU 后变化，刊登面板据此提示核对变体集合。
+const activeSkuIds = computed<string[]>(() =>
+  skuItems.value
+    .filter((sku) => sku.status === 'ACTIVE')
+    .map((sku) => sku.sku_id)
+    .sort(),
+)
+
 function closeProductDetail() {
   productDetail.value = null
   productDetailError.value = ''
@@ -1692,7 +1701,7 @@ onMounted(() => {
                 </label>
                 <p class="supplier-title">
                   <span class="badge" :data-status="item.archive_status">
-                    {{ archiveStatusLabel(item.archive_status) }}
+                    商品档案状态：{{ archiveStatusLabel(item.archive_status) }}
                   </span>
                   <span class="meta">修订 {{ item.revision }}</span>
                 </p>
@@ -1801,6 +1810,14 @@ onMounted(() => {
                 :product-id="productDetail.product_id"
                 :scope-id="productScopeId"
                 :csrf-token="session?.csrf_token ?? ''"
+              />
+
+              <ListingPanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+                :product-status="productDetail.archive_status"
+                :active-sku-ids="activeSkuIds"
               />
 
               <ProductImagePanel
