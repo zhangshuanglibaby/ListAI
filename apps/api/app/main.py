@@ -79,6 +79,12 @@
   （必须带 Idempotency-Key；只走内置回放，不联网、不上传图片；候选不确认任何事实，
   也不新增任何规格）。
 
+任务 35 的知识关键词检索接口（只读，要求同源 admin 会话）：
+- GET    /api/v1/retrieval/keyword：按中文术语、英文字段名或规则编号检索有出处的片段；
+  检索前过滤数据范围、授权范围、有效版本、平台、市场与类目，未标注的适用通用规范保留；
+  历史复盘必须显式给出旧快照版本；原问题原样保留并补充双语术语，精确字段名与规则编号优先；
+  至多返回十条候选，每条含排名、命中原因与父章节；文档变化只提示复查执行规则。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -109,6 +115,7 @@ from . import (
     model_modes,
     product_images,
     products,
+    retrieval,
     skus,
     supplier_links,
     suppliers,
@@ -4609,6 +4616,14 @@ VERSION_NOT_READY_ERROR = {
     "code": "VERSION_NOT_READY",
     "message": "目标版本不存在或尚未就绪",
 }
+INDEX_NOT_VERIFIED_ERROR = {
+    "code": "INDEX_NOT_VERIFIED",
+    "message": "新索引未通过验证，激活版本保持不变",
+}
+SNAPSHOT_NOT_FOUND_ERROR = {
+    "code": "SNAPSHOT_NOT_FOUND",
+    "message": "指定的旧快照版本不存在或不属于该范围",
+}
 ASSET_NOT_FOUND_FOR_DOCUMENT_ERROR = {
     "code": "ASSET_NOT_FOUND",
     "message": "指定的资料不存在",
@@ -4974,6 +4989,9 @@ def activate_document_version_endpoint(
     except knowledge.DocumentParseFailedError:
         LOGGER.info("document activation rejected: target version parse failed")
         return _json({**DOCUMENT_PARSE_FAILED_ERROR, "document_id": document_id}, 409)
+    except knowledge.IndexNotVerifiedError:
+        LOGGER.info("document activation rejected: new index not verified")
+        return _json({**INDEX_NOT_VERIFIED_ERROR, "document_id": document_id}, 409)
     except knowledge.VersionNotReadyError:
         LOGGER.info("document activation rejected: target version not ready")
         return _json({**VERSION_NOT_READY_ERROR, "document_id": document_id}, 409)
@@ -4997,3 +5015,85 @@ def activate_document_version_endpoint(
         version_id,
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, body)
+
+
+# --- 知识关键词检索（任务 35） -----------------------------------------
+
+RETRIEVAL_PATH = "/api/v1/retrieval/keyword"
+
+
+@app.get(RETRIEVAL_PATH)
+def keyword_retrieval_endpoint(
+    request: Request,
+    q: str | None = None,
+    scope_id: str | None = None,
+    access_scope: str | None = None,
+    platform: str | None = None,
+    market: str | None = None,
+    category: str | None = None,
+    snapshot_version_id: str | None = None,
+) -> Response:
+    """按关键词检索有出处的知识片段；只读接口，要求同源 admin 会话。
+
+    检索前先过滤数据范围、授权范围、有效版本、平台、市场与类目；未标注平台、市场或
+    类目的文档视为适用通用规范，任何过滤条件下都保留。缺省只检索各文档的激活版本，
+    历史复盘必须显式给出旧快照版本。原问题原样保留并补充双语术语，精确字段名与规则
+    编号优先；至多返回十条候选，每条给出排名、命中原因与父章节。文档变化只提示复查
+    执行规则，不改写任何程序校验逻辑。
+    """
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    question = (q or "").strip()
+    if not question or len(question) > retrieval.MAX_QUESTION_LENGTH:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _document_scope(scope_id)
+    access_value = (access_scope or "").strip() or retrieval.DEFAULT_ACCESS_SCOPE
+    snapshot_value = (snapshot_version_id or "").strip() or None
+
+    try:
+        if snapshot_value is not None:
+            snapshot = knowledge.verify_version_snapshot(scope_value, snapshot_value)
+            if snapshot is None:
+                return _json(SNAPSHOT_NOT_FOUND_ERROR, 404)
+        rows = knowledge.list_retrieval_rows(
+            scope_value,
+            access_scope=access_value,
+            platform=_optional_text(platform),
+            market=_optional_text(market),
+            category=_optional_text(category),
+            snapshot_version_id=snapshot_value,
+        )
+        pending = knowledge.list_documents_pending_review(
+            scope_value, access_scope=access_value
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("keyword retrieval failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    filters = {
+        "scope_id": scope_value,
+        "access_scope": access_value,
+        "platform": _optional_text(platform),
+        "market": _optional_text(market),
+        "category": _optional_text(category),
+        "snapshot": (
+            retrieval.SNAPSHOT_EXPLICIT if snapshot_value else retrieval.SNAPSHOT_ACTIVE
+        ),
+        "snapshot_version_id": snapshot_value,
+    }
+    body = retrieval.build_search_response(
+        question=question,
+        rows=rows,
+        filters=filters,
+        review_document_ids=pending,
+    )
+    LOGGER.info(
+        "keyword retrieval finished (scope=%s, candidates=%s, matched=%s)",
+        scope_value,
+        len(body["candidates"]),
+        body["total_matched"],
+    )
+    return _json(body, 200)

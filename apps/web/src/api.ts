@@ -1951,3 +1951,84 @@ export async function activateKnowledgeVersion(params: {
     params.csrfToken,
   )
 }
+
+// 知识关键词检索（任务 35）：检索前过滤范围、授权范围、有效版本、平台、市场与类目；
+// 历史复盘必须显式给出旧快照版本；至多返回十条候选，每条含排名、命中原因与父章节。
+export interface RetrievalMatchReason {
+  code: string
+  detail: string
+}
+
+export interface RetrievalCandidate {
+  rank: number
+  score: number
+  chunk_id: string
+  document_id: string
+  document_title: string | null
+  version_id: string
+  version_label: string | null
+  chunk_index: number
+  parent_section: string
+  rule_number: string | null
+  term: string | null
+  content: string
+  language: string
+  source_type: string
+  source_url: string | null
+  match_reasons: RetrievalMatchReason[]
+}
+
+export interface RetrievalExpandedTerm {
+  term: string
+  kind: string
+  language: string
+  source: string
+}
+
+export interface RetrievalNotice {
+  code: string
+  document_id?: string
+  message: string
+}
+
+export interface RetrievalFilters {
+  scope_id: string
+  access_scope: string
+  platform: string | null
+  market: string | null
+  category: string | null
+  snapshot: string
+  snapshot_version_id: string | null
+}
+
+export interface KeywordRetrievalPayload {
+  question: string
+  expanded_terms: string[]
+  expanded_term_details: RetrievalExpandedTerm[]
+  filters: RetrievalFilters
+  candidate_limit: number
+  total_matched: number
+  candidates: RetrievalCandidate[]
+  notices: RetrievalNotice[]
+}
+
+export async function searchKnowledgeByKeyword(params: {
+  question: string
+  scopeId?: string | null
+  accessScope?: string | null
+  platform?: string | null
+  market?: string | null
+  category?: string | null
+  snapshotVersionId?: string | null
+}): Promise<ApiResult<KeywordRetrievalPayload>> {
+  const query = buildQuery({
+    q: params.question,
+    scope_id: params.scopeId ?? null,
+    access_scope: params.accessScope ?? null,
+    platform: params.platform ?? null,
+    market: params.market ?? null,
+    category: params.category ?? null,
+    snapshot_version_id: params.snapshotVersionId ?? null,
+  })
+  return getJson<KeywordRetrievalPayload>(`/api/v1/retrieval/keyword${query}`)
+}

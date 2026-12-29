@@ -202,6 +202,7 @@ class FakeKnowledge:
     RevisionConflictError = knowledge_module.RevisionConflictError
     VersionNotReadyError = knowledge_module.VersionNotReadyError
     DocumentParseFailedError = knowledge_module.DocumentParseFailedError
+    IndexNotVerifiedError = knowledge_module.IndexNotVerifiedError
 
     VALID_SOURCE_TYPES = knowledge_module.VALID_SOURCE_TYPES
     VALID_STATUSES = knowledge_module.VALID_STATUSES

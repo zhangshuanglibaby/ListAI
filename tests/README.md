@@ -624,3 +624,37 @@ uv run pytest tests/test_knowledge_documents_contract.py -v
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`knowledge_documents`、
 `knowledge_document_versions` 与 `knowledge_document_chunks` 三张表由
 `apps/api/migrations/versions/0016_knowledge_documents.py` 创建。
+
+## 26. 知识关键词检索契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_keyword_retrieval_contract.py -v
+```
+
+用内存替身替换会话、工作台幂等记录、资料与知识文档存储；查询扩展、打分排序与对外载荷直接复用
+`app/retrieval.py` 的真实实现，逐条断言任务 35 的验收要求：
+
+- `GET /api/v1/retrieval/keyword` 只读，要求同源 admin 会话；未登录返回 401；问题为空或超过
+  200 字符返回 422；
+- 检索前过滤数据范围、授权范围、有效版本、平台、市场与类目；未标注平台、市场或类目的文档视为
+  适用通用规范，任何过滤条件下都保留；跨范围与跨授权范围的文档一律不出现；
+- 缺省只检索各文档的激活版本；历史复盘必须显式给出 `snapshot_version_id`，未知的旧快照返回 404
+  （`code=SNAPSHOT_NOT_FOUND`）；
+- 原问题原样保留在 `question`，补充的双语术语列在 `expanded_terms` 与 `expanded_term_details`；
+  中文术语「在线商店可见性」与英文字段名 `Published on online store` 互为补充术语，两种问法命中同一片段；
+- 精确规则编号（`RULE_NUMBER_EXACT`）与精确字段名（`FIELD_NAME_EXACT`）优先于普通词命中；术语字段精确
+  命中记为 `TERM_EXACT`；
+- 至多返回十条候选（`candidate_limit=10`），每条含 `rank`、`score`、`parent_section`、`rule_number`、
+  `term`、出处（`document_id`、`version_id`、`source_type`、`source_url`）与非空 `match_reasons`；
+- 激活前先验证新索引：目标版本没有任何可用片段时返回 409（`code=INDEX_NOT_VERIFIED`）或解析失败
+  409（`code=DOCUMENT_PARSE_FAILED`），已有激活版本保持不变，检索仍只命中旧版本；验证通过后原子切换；
+- 文档存在比激活版本更新的待核对版本时，响应 `notices` 给出 `EXECUTION_RULES_REVIEW_REQUIRED`
+  提示复查执行规则，且不改写任何检索结果；损坏文档不产生任何候选。
+
+前端面板（`apps/web/src/KnowledgeRetrievalPanel.vue`）在同一接口上按中文术语、英文字段名或规则编号检索，
+展示原问题、补充的双语术语、应用的过滤条件、排名、命中原因、父章节与出处，并提示复查执行规则；
+前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 读取与索引验证；检索只读取任务 34 已有的三张知识表，
+不新增任何表，也不改写任何程序校验逻辑。
