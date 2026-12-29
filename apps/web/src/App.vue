@@ -14,6 +14,7 @@ import {
   fetchScopes,
   fetchSession,
   fetchSettings,
+  fetchSkus,
   fetchSuppliers,
   fetchWorkbench,
   login,
@@ -35,6 +36,7 @@ import {
   type ServiceState,
   type SessionInfo,
   type SettingsPayload,
+  type Sku,
   fetchAssetContent,
   type Asset,
   type AssetPurpose,
@@ -165,6 +167,9 @@ const newProductCode = ref('')
 const productDetail = ref<Product | null>(null)
 const productDetailLoading = ref(false)
 const productDetailError = ref('')
+const skuItems = ref<Sku[]>([])
+const skuLoading = ref(false)
+const skuError = ref('')
 const editProductName = ref('')
 const editProductRevision = ref(0)
 const editProductError = ref('')
@@ -820,6 +825,9 @@ function clearProductState() {
   productDetailError.value = ''
   editProductError.value = ''
   editProductConflict.value = null
+  skuItems.value = []
+  skuLoading.value = false
+  skuError.value = ''
   resetProductTaskState()
 }
 
@@ -972,6 +980,42 @@ async function openProductDetail(productId: string) {
   productDetail.value = result.data
   editProductName.value = result.data.name
   editProductRevision.value = result.data.revision
+  await loadSkus(result.data.product_id)
+}
+
+// SKU 列表只包含已登记的实际规格；未提供的组合不会被补建，也不显示为零库存。
+async function loadSkus(productId: string) {
+  skuLoading.value = true
+  skuError.value = ''
+  const result = await fetchSkus({
+    productId,
+    scopeId: productScopeId.value || null,
+  })
+  skuLoading.value = false
+  if (!result.ok) {
+    skuItems.value = []
+    skuError.value = result.message
+    return
+  }
+  skuItems.value = Array.isArray(result.data.items) ? result.data.items : []
+}
+
+function skuOptionsLabel(sku: Sku): string {
+  if (!Array.isArray(sku.options) || sku.options.length === 0) {
+    return '无销售选项（单一规格）'
+  }
+  return sku.options.map((option) => `${option.name}: ${option.value}`).join(' / ')
+}
+
+// 外部编码缺失必须明确标注，不能显示为 0 或空白。
+function skuExternalCodeLabel(sku: Sku): string {
+  return sku.external_code === null || sku.external_code === undefined || sku.external_code === ''
+    ? '外部编码缺失'
+    : sku.external_code
+}
+
+function skuStatusLabel(status: string): string {
+  return status === 'ARCHIVED' ? '已归档' : '在册'
 }
 
 function closeProductDetail() {
@@ -979,6 +1023,9 @@ function closeProductDetail() {
   productDetailError.value = ''
   editProductConflict.value = null
   editProductError.value = ''
+  skuItems.value = []
+  skuLoading.value = false
+  skuError.value = ''
   resetProductTaskState()
 }
 
@@ -1702,6 +1749,40 @@ onMounted(() => {
                 }}</span>
               </p>
               <p class="meta">范围：{{ productDetail.scope_id }}</p>
+
+              <div class="product-skus" data-testid="product-skus">
+                <h4>已登记的 SKU</h4>
+                <p class="meta">
+                  只展示已登记的实际规格；未提供的组合不会被补建，也不表示为零库存。
+                </p>
+                <p v-if="skuLoading" class="meta">正在读取 SKU…</p>
+                <p
+                  v-else-if="skuError"
+                  class="error"
+                  role="alert"
+                  data-testid="product-skus-error"
+                >
+                  {{ skuError }}
+                </p>
+                <p v-else-if="skuItems.length === 0" class="meta" data-testid="product-skus-empty">
+                  尚未登记任何 SKU。
+                </p>
+                <ul v-else class="plain-list" data-testid="product-skus-list">
+                  <li
+                    v-for="sku in skuItems"
+                    :key="sku.sku_id"
+                    :data-testid="`product-sku-${sku.sku_id}`"
+                  >
+                    内部编码：<span data-testid="sku-internal-code">{{ sku.internal_code }}</span>；
+                    外部编码：<span data-testid="sku-external-code">{{
+                      skuExternalCodeLabel(sku)
+                    }}</span>；
+                    销售选项：<span data-testid="sku-options">{{ skuOptionsLabel(sku) }}</span>；
+                    状态：<span data-testid="sku-status">{{ skuStatusLabel(sku.status) }}</span>；
+                    修订：<span data-testid="sku-revision">{{ sku.revision }}</span>
+                  </li>
+                </ul>
+              </div>
 
               <div class="product-task" data-testid="product-task">
                 <h4>档案检查</h4>
