@@ -38,8 +38,21 @@ const detail = ref<TaskItem | null>(null)
 const detailError = ref('')
 const events = ref<TaskEvent[]>([])
 const streamState = ref<'idle' | 'connected' | 'interrupted'>('idle')
+const lastEventId = ref(0)
 
 let source: EventSource | null = null
+let pollTimer: ReturnType<typeof setInterval> | null = null
+let reconnectTimer: ReturnType<typeof setTimeout> | null = null
+let activeDetailTaskId = ''
+let reconnectAttempts = 0
+
+const TERMINAL_STATUSES = new Set(['SUCCEEDED', 'FAILED', 'CANCELLED'])
+const POLL_INTERVAL_MS = 1500
+const MAX_RECONNECT_ATTEMPTS = 3
+
+function isTerminal(status: string): boolean {
+  return TERMINAL_STATUSES.has(status)
+}
 
 const STATUS_LABEL: Record<string, string> = {
   PENDING: '排队中',
@@ -100,7 +113,18 @@ function eventLabel(type: string): string {
   return EVENT_TYPE_LABEL[type] ?? type
 }
 
+function stopPolling(): void {
+  if (pollTimer !== null) {
+    clearInterval(pollTimer)
+    pollTimer = null
+  }
+}
+
 function closeStream(): void {
+  if (reconnectTimer !== null) {
+    clearTimeout(reconnectTimer)
+    reconnectTimer = null
+  }
   if (source) {
     source.close()
     source = null
@@ -108,6 +132,22 @@ function closeStream(): void {
   if (streamState.value === 'connected') {
     streamState.value = 'idle'
   }
+}
+
+// 持续断线时退化为轮询任务快照：终态立即停止，不把断线写成业务失败。
+function startPolling(taskId: string): void {
+  if (isTerminal(detail.value?.status ?? '')) {
+    stopPolling()
+    return
+  }
+  stopPolling()
+  pollTimer = setInterval(() => {
+    if (activeDetailTaskId !== taskId) {
+      stopPolling()
+      return
+    }
+    void refreshDetail(taskId)
+  }, POLL_INTERVAL_MS)
 }
 
 async function loadTasks(): Promise<void> {
@@ -158,14 +198,29 @@ async function submitTask(): Promise<void> {
 
 async function refreshDetail(taskId: string): Promise<void> {
   const result = await fetchTask(taskId, props.scopeId || null)
+  if (activeDetailTaskId !== taskId) return
   if (!result.ok) {
+    // 会话过期或查询失败只显示查询错误，不把断线显示为业务失败
     detailError.value = result.message
     return
   }
   detailError.value = ''
   const previousStatus = detail.value?.status ?? null
-  detail.value = result.data
-  if (previousStatus !== result.data.status) {
+  const incoming = result.data
+  // 终态不得回退：滞后快照不能把已完成状态改回非终态
+  if (isTerminal(previousStatus) && !isTerminal(incoming.status)) {
+    return
+  }
+  const incomingLastId =
+    typeof incoming.last_event_id === 'number' ? incoming.last_event_id : 0
+  lastEventId.value = Math.max(lastEventId.value, incomingLastId)
+  detail.value = incoming
+  if (isTerminal(incoming.status)) {
+    stopPolling()
+    closeStream()
+    streamState.value = 'idle'
+  }
+  if (previousStatus !== incoming.status) {
     // 状态从失败变为其他状态（或相反）时，工作台失败计数必须同步刷新
     notifyTasksChanged()
   }
@@ -173,20 +228,34 @@ async function refreshDetail(taskId: string): Promise<void> {
 
 function connectStream(taskId: string): void {
   closeStream()
-  const opened = openTaskEvents(taskId, props.scopeId || null)
+  if (isTerminal(detail.value?.status ?? '')) {
+    stopPolling()
+    streamState.value = 'idle'
+    return
+  }
+  const opened = openTaskEvents(taskId, props.scopeId || null, lastEventId.value)
   if (!opened) {
     streamState.value = 'interrupted'
+    startPolling(taskId)
     return
   }
   source = opened
   streamState.value = 'connected'
+  reconnectAttempts = 0
   const types = ['node_finished', 'waiting_human', 'failed', 'completed']
   for (const type of types) {
     opened.addEventListener(type, (raw: MessageEvent) => {
       try {
         const parsed = JSON.parse(String(raw.data)) as TaskEvent
-        if (!events.value.some((item) => item.id === parsed.id)) {
-          events.value = [...events.value, parsed]
+        // 按序号去重，不重复展示、也不回退到更早的序号
+        if (
+          Number.isInteger(parsed.id) &&
+          parsed.id > lastEventId.value &&
+          parsed.task_id === taskId &&
+          !events.value.some((item) => item.id === parsed.id)
+        ) {
+          events.value = [...events.value, parsed].sort((a, b) => a.id - b.id)
+          lastEventId.value = parsed.id
         }
       } catch {
         // 无法解析的事件不展示，也不改变任务状态
@@ -195,32 +264,69 @@ function connectStream(taskId: string): void {
     })
   }
   opened.onerror = () => {
-    // 断线不是处理失败：先取最新任务快照，再由用户决定是否重连
+    // 断线、事件缺口与历史过期都不是业务失败：先取最新快照，再按游标重连或轮询
     closeStream()
     streamState.value = 'interrupted'
-    void refreshDetail(taskId)
+    void refreshDetail(taskId).then(() => {
+      if (activeDetailTaskId !== taskId) return
+      if (isTerminal(detail.value?.status ?? '')) {
+        stopPolling()
+        streamState.value = 'idle'
+        return
+      }
+      startPolling(taskId)
+      reconnectAttempts += 1
+      if (reconnectAttempts <= MAX_RECONNECT_ATTEMPTS) {
+        reconnectTimer = setTimeout(() => {
+          reconnectTimer = null
+          if (
+            activeDetailTaskId === taskId &&
+            !isTerminal(detail.value?.status ?? '')
+          ) {
+            connectStream(taskId)
+          }
+        }, 1000 * reconnectAttempts)
+      }
+    })
   }
 }
 
 async function openDetail(taskId: string): Promise<void> {
+  activeDetailTaskId = taskId
   events.value = []
   detail.value = null
+  detailError.value = ''
+  lastEventId.value = 0
+  reconnectAttempts = 0
+  stopPolling()
   await refreshDetail(taskId)
-  connectStream(taskId)
+  if (activeDetailTaskId === taskId && !isTerminal(detail.value?.status ?? '')) {
+    connectStream(taskId)
+  }
 }
 
 function closeDetail(): void {
+  activeDetailTaskId = ''
   closeStream()
+  stopPolling()
   detail.value = null
   events.value = []
+  lastEventId.value = 0
+  reconnectAttempts = 0
   streamState.value = 'idle'
 }
 
 async function reconnect(): Promise<void> {
   const current = detail.value
   if (!current) return
-  // 重连前先取最新快照，避免把断线显示为处理失败
+  reconnectAttempts = 0
+  stopPolling()
+  // 重连前先取最新快照，避免把断线显示为处理失败或回退已完成状态
   await refreshDetail(current.task_id)
+  if (isTerminal(detail.value?.status ?? '')) {
+    streamState.value = 'idle'
+    return
+  }
   connectStream(current.task_id)
 }
 
@@ -264,6 +370,9 @@ async function cancelCurrent(): Promise<void> {
   }
   detail.value = result.data
   message.value = '任务已取消，被取消的任务不会再写回结果。'
+  closeStream()
+  stopPolling()
+  streamState.value = 'idle'
   await loadTasks()
 }
 
@@ -285,6 +394,7 @@ void loadTasks()
 
 onBeforeUnmount(() => {
   closeStream()
+  stopPolling()
 })
 </script>
 
