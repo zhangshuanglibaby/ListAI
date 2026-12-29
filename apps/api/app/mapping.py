@@ -613,6 +613,27 @@ def build_decisions(
     return decisions
 
 
+def stored_decisions(
+    columns: list[dict[str, Any]],
+) -> dict[tuple[int, int], dict[str, Any]] | None:
+    """从预览记录里取出保存下来的逐列判定；记录里没有判定时返回 None。
+
+    预览把判定随列一起保存，后续读取按同一次预览的判定为准，
+    不会因为重算而把人工决定或已确认模板的列当成未识别列。
+    """
+    decisions: dict[tuple[int, int], dict[str, Any]] = {}
+    for column in columns:
+        if "decision" not in column:
+            return None
+        key = (column["sheet_index"], column["column"])
+        decisions[key] = {
+            "target_field": column.get("target_field"),
+            "decision": column.get("decision", DECISION_UNRECOGNIZED),
+            "confirmed": bool(column.get("confirmed", False)),
+        }
+    return decisions
+
+
 def pending_items(
     columns: list[dict[str, Any]], decisions: dict[tuple[int, int], dict[str, Any]]
 ) -> list[dict[str, Any]]:
