@@ -7,6 +7,7 @@ import ProductImagePanel from './ProductImagePanel.vue'
 import AttributeDraftPanel from './AttributeDraftPanel.vue'
 import ListingPanel from './ListingPanel.vue'
 import SupplierLinksPanel from './SupplierLinksPanel.vue'
+import VisionCandidatePanel from './VisionCandidatePanel.vue'
 import {
   archiveProduct,
   createDemo,
@@ -1821,6 +1822,13 @@ onMounted(() => {
               />
 
               <ProductImagePanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+                :skus="skuItems"
+              />
+
+              <VisionCandidatePanel
                 :product-id="productDetail.product_id"
                 :scope-id="productScopeId"
                 :csrf-token="session?.csrf_token ?? ''"

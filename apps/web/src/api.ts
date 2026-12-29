@@ -1657,3 +1657,122 @@ export function openAssistantEvents(
     { withCredentials: true },
   )
 }
+
+// 详情图片与规格参数表的视觉候选（任务 17）：只走内置回放，不联网、不上传图片。
+export interface VisionEvidenceRegion {
+  x: number
+  y: number
+  width: number
+  height: number
+}
+
+export interface VisionCandidateEvidence {
+  region: VisionEvidenceRegion | null
+  text: string
+}
+
+export interface VisionCandidate {
+  attribute: string
+  value: string | null
+  unit: string | null
+  sku_id: string | null
+  confidence: number
+  low_confidence: boolean
+  source: string
+  confirmed: boolean
+  evidence: VisionCandidateEvidence
+}
+
+export interface VisionRejectedItem {
+  attribute: string
+  code: string
+  message: string
+}
+
+export interface VisionInputSummary {
+  image_id: string
+  local_snapshot: boolean
+  public_url?: string | null
+}
+
+export interface VisionCandidatesPayload {
+  candidate_id: string
+  product_id: string
+  image_id: string
+  mode: string
+  model: string
+  display_name?: string
+  role: string
+  capability?: string
+  status: string
+  candidates: VisionCandidate[]
+  rejected: VisionRejectedItem[]
+  input_summary: VisionInputSummary
+  needs_more_material: boolean
+}
+
+export type VisionCandidatesOutcome =
+  | { ok: true; data: VisionCandidatesPayload }
+  | { ok: false; status: number; code: string; message: string; options: string[] }
+
+export async function createVisionCandidates(params: {
+  productId: string
+  imageId: string
+  sampleId: string
+  templateVersion: string
+  outputContractVersion: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<VisionCandidatesOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    image_id: params.imageId,
+    sample_id: params.sampleId,
+    template_version: params.templateVersion,
+    output_contract_version: params.outputContractVersion,
+  }
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/vision-candidates${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as VisionCandidatesPayload }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '视觉候选生成失败，请重试。',
+      options: Array.isArray(payload?.options) ? (payload.options as string[]) : [],
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      options: [],
+    }
+  }
+}
