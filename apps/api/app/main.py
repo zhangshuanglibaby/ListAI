@@ -59,6 +59,8 @@ from pydantic import BaseModel, ConfigDict
 from . import (
     assets,
     extractions,
+    imports,
+    mapping,
     model_modes,
     products,
     skus,
@@ -2472,3 +2474,395 @@ def cancel_task_endpoint(
 
     LOGGER.info("task cancelled (task=%s)", task_id)
     return _task_finish(namespace, idem_key, fingerprint, 200, record.to_payload())
+
+
+# --- 报价表解析与映射模板（任务 11） -----------------------------------
+
+
+IMPORTS_PATH = "/api/v1/imports"
+MAPPING_TEMPLATES_PATH = "/api/v1/suppliers/{supplier_id}/mapping-templates"
+PREVIEW_NAMESPACE = "imports:preview"
+TEMPLATE_NAMESPACE = "imports:mapping-templates"
+
+SUPPLIER_NOT_FOUND_CODE = "SUPPLIER_NOT_FOUND"
+ASSET_NOT_FOUND_CODE = "ASSET_NOT_FOUND"
+PREVIEW_NOT_FOUND_ERROR = {
+    "code": "PREVIEW_NOT_FOUND",
+    "message": "指定的预览不存在",
+}
+VALID_IMPORT_MODES: tuple[str, ...] = ("incremental", "full")
+
+
+class ImportPreviewRequest(BaseModel):
+    """预览请求体；mapping 省略或为空表示本次不做人工决定。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    supplier_id: str
+    asset_ids: list[str]
+    mapping: dict[str, Any] | None = None
+    mode: str = "incremental"
+    scope_id: str | None = None
+
+
+class MappingTemplateRequest(BaseModel):
+    """保存模板的请求体；mapping 必须覆盖工作簿中的每个原始表头。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    preview_id: str
+    mapping: dict[str, Any]
+    scope_id: str | None = None
+
+
+def _mapping_error_response(exc: Any) -> Response:
+    body: dict[str, Any] = {"code": exc.code, "message": exc.message}
+    if exc.field_errors:
+        body["field_errors"] = exc.field_errors
+    return _json(body, 422)
+
+
+def _template_object(
+    reusable: Any | None,
+    comparable: Any | None,
+    columns: list[dict[str, Any]],
+) -> dict[str, Any]:
+    """模板复用状态：可复用时给出标识，否则给出缺列、新增列与改名列。"""
+    if reusable is not None:
+        return {
+            "template_id": reusable.template_id,
+            "version": int(reusable.version),
+            "applied": True,
+            "missing_columns": [],
+            "added_columns": [],
+            "renamed_columns": [],
+        }
+    if comparable is None:
+        return {
+            "template_id": None,
+            "version": None,
+            "applied": False,
+            "missing_columns": [],
+            "added_columns": [],
+            "renamed_columns": [],
+        }
+    diff = mapping.template_columns_diff(list(comparable.columns), columns)
+    return {
+        "template_id": None,
+        "version": None,
+        "applied": False,
+        "missing_columns": diff["missing_columns"],
+        "added_columns": diff["added_columns"],
+        "renamed_columns": diff["renamed_columns"],
+    }
+
+
+@app.post(IMPORTS_PATH + "/preview")
+def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> Response:
+    """预览报价表：保留工作表、行列与原始值，标注规则命中、模板复用与人工决定。
+
+    映射阶段不创建或修改任何正式商品。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    supplier_id = (payload.supplier_id or "").strip()
+    asset_ids = [
+        item.strip() for item in (payload.asset_ids or []) if isinstance(item, str)
+    ]
+    mode = (payload.mode or "").strip()
+    if not supplier_id or len(asset_ids) != 1 or mode not in VALID_IMPORT_MODES:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    asset_id = asset_ids[0]
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{PREVIEW_NAMESPACE}:{scope_value}:{supplier_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        supplier = suppliers.get_supplier(scope_value, supplier_id)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier lookup failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if supplier is None:
+        return _json(
+            {"code": SUPPLIER_NOT_FOUND_CODE, "message": "指定的供应商不存在"}, 404
+        )
+
+    try:
+        asset = assets.get_asset(scope_value, asset_id)
+    except assets.AssetStoreError:
+        LOGGER.error("asset lookup failed: asset storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if asset is None:
+        return _json({"code": ASSET_NOT_FOUND_CODE, "message": "指定的资料不存在"}, 404)
+    data = assets.read_asset_content(asset)
+    if data is None:
+        return _json({"code": ASSET_NOT_FOUND_CODE, "message": "指定的资料不存在"}, 404)
+
+    try:
+        workbook = mapping.parse_workbook(data)
+    except mapping.WorkbookError as exc:
+        return _json({"code": mapping.INVALID_WORKBOOK_CODE, "message": str(exc)}, 422)
+
+    columns = workbook.columns()
+    header_fingerprint = mapping.header_fingerprint(workbook)
+
+    try:
+        manual = mapping.resolve_mapping_keys(payload.mapping or {}, columns)
+    except mapping.MappingError as exc:
+        return _mapping_error_response(exc)
+
+    try:
+        reusable = imports.reusable_template(
+            scope_value, supplier_id, header_fingerprint
+        )
+        comparable = (
+            None
+            if reusable is not None
+            else imports.comparable_template(scope_value, supplier_id)
+        )
+    except imports.ImportStoreError:
+        LOGGER.error("template lookup failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    template_targets = (
+        mapping.template_targets_for_columns(list(reusable.resolved), columns)
+        if reusable is not None
+        else None
+    )
+
+    decisions = mapping.build_decisions(columns, manual, template_targets)
+    targets = {key: decision["target_field"] for key, decision in decisions.items()}
+    decided = {
+        key
+        for key, decision in decisions.items()
+        if decision["decision"] in (mapping.DECISION_MANUAL, mapping.DECISION_TEMPLATE)
+    }
+    try:
+        mapping.validate_price_mapping(columns, targets)
+        mapping.validate_duplicate_targets(columns, targets, decided)
+    except mapping.MappingError as exc:
+        return _mapping_error_response(exc)
+
+    try:
+        preview = imports.create_preview(
+            scope_value,
+            supplier_id,
+            asset_id,
+            mode,
+            header_fingerprint,
+            columns,
+        )
+    except imports.ImportStoreError:
+        LOGGER.error("preview write failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    sheets_payload: list[dict[str, Any]] = []
+    for index, sheet in enumerate(workbook.sheets):
+        per_sheet = {
+            column["column"]: decisions[(index, column["column"])]
+            for column in columns
+            if column["sheet_index"] == index
+        }
+        sheets_payload.append(
+            {
+                "name": sheet.name,
+                "header_row": mapping.HEADER_ROW,
+                "headers": sheet.header_payload(per_sheet),
+                "sample_rows": sheet.sample_payload(),
+            }
+        )
+
+    body: dict[str, Any] = {
+        "preview_id": preview.preview_id,
+        "revision": int(preview.revision),
+        "supplier_id": supplier_id,
+        "asset_id": asset_id,
+        "mode": mode,
+        "header_fingerprint": header_fingerprint,
+        "sheets": sheets_payload,
+        "pending_items": mapping.pending_items(columns, decisions),
+        "mapping_suggestions": mapping.mapping_suggestions(columns, decisions),
+        "template": _template_object(reusable, comparable, columns),
+    }
+    LOGGER.info(
+        "import preview created (scope=%s, supplier=%s, template_applied=%s)",
+        scope_value,
+        supplier_id,
+        reusable is not None,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, body)
+
+
+@app.post(MAPPING_TEMPLATES_PATH)
+def create_mapping_template_endpoint(
+    supplier_id: str, payload: MappingTemplateRequest, request: Request
+) -> Response:
+    """保存供应商映射模板；关键列缺失时不写入或修改任何模板。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    preview_id = (payload.preview_id or "").strip()
+    if not preview_id or not isinstance(payload.mapping, dict):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{TEMPLATE_NAMESPACE}:{scope_value}:{supplier_id}"
+    fingerprint = _fingerprint(
+        namespace, {"preview_id": preview_id, "mapping": payload.mapping}
+    )
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        supplier = suppliers.get_supplier(scope_value, supplier_id)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier lookup failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if supplier is None:
+        return _json(
+            {"code": SUPPLIER_NOT_FOUND_CODE, "message": "指定的供应商不存在"}, 404
+        )
+
+    try:
+        preview = imports.get_preview(scope_value, preview_id)
+    except imports.ImportStoreError:
+        LOGGER.error("preview lookup failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if preview is None or preview.supplier_id != supplier_id:
+        return _json(PREVIEW_NOT_FOUND_ERROR, 404)
+
+    columns = [dict(item) for item in preview.columns]
+    try:
+        manual = mapping.resolve_mapping_keys(payload.mapping, columns)
+        mapping.validate_price_mapping(columns, manual)
+        mapping.validate_duplicate_targets(columns, manual, set(manual))
+    except mapping.MappingError as exc:
+        return _mapping_error_response(exc)
+
+    resolved = [
+        {
+            "sheet": column["sheet"],
+            "column": column["column"],
+            "raw_header": column["raw_header"],
+            "target_field": manual.get((column["sheet_index"], column["column"])),
+        }
+        for column in columns
+    ]
+    covered = {item["target_field"] for item in resolved if item["target_field"]}
+    missing = [field for field in mapping.KEY_FIELDS if field not in covered]
+    if missing:
+        return _json(
+            {
+                "code": mapping.MISSING_KEY_COLUMN_CODE,
+                "message": "关键列未映射，模板未保存",
+                "field_errors": [
+                    {"target_field": field, "message": f"缺少关键列：{field}"}
+                    for field in missing
+                ],
+            },
+            422,
+        )
+
+    try:
+        existing = imports.find_template_by_mapping(
+            scope_value, supplier_id, preview.header_fingerprint, resolved
+        )
+        if existing is not None:
+            return _task_finish(
+                namespace, idem_key, fingerprint, 200, existing.to_payload()
+            )
+        record = imports.create_template(
+            scope_value,
+            supplier_id,
+            preview.header_fingerprint,
+            payload.mapping,
+            columns,
+            resolved,
+        )
+    except imports.ImportStoreError:
+        LOGGER.error("template write failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "mapping template saved (supplier=%s, version=%s)", supplier_id, record.version
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, record.to_payload())
+
+
+@app.get(MAPPING_TEMPLATES_PATH)
+def list_mapping_templates_endpoint(
+    supplier_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    header_fingerprint: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按供应商与表头指纹分页返回模板的全部历史版本。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = imports.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > imports.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _task_scope(scope_id)
+
+    try:
+        supplier = suppliers.get_supplier(scope_value, supplier_id)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier lookup failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if supplier is None:
+        return _json(
+            {"code": SUPPLIER_NOT_FOUND_CODE, "message": "指定的供应商不存在"}, 404
+        )
+
+    fingerprint_value = (header_fingerprint or "").strip() or None
+    try:
+        records, next_cursor = imports.list_templates(
+            scope_value, supplier_id, fingerprint_value, cursor, limit_value
+        )
+    except imports.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except imports.ImportStoreError:
+        LOGGER.error("template listing failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {
+            "items": [record.to_payload() for record in records],
+            "next_cursor": next_cursor,
+        },
+        200,
+    )

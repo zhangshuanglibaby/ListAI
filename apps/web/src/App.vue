@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
+import ImportMappingPanel from './ImportMappingPanel.vue'
 import {
   archiveProduct,
   createDemo,
@@ -1916,6 +1917,11 @@ onMounted(() => {
               :products="productItems"
               :failed-count="workbench?.tasks?.failed ?? 0"
               @tasks-changed="refreshTaskSummary"
+            />
+
+            <ImportMappingPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
             />
 
             <h3>待办</h3>
