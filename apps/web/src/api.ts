@@ -1099,3 +1099,170 @@ export function assetContentUrl(assetId: string, scopeId?: string | null): strin
   const query = buildQuery({ scope_id: scopeId ?? null })
   return `/api/v1/assets/${encodeURIComponent(assetId)}/content${query}`
 }
+
+export interface SupplierProduct {
+  supplier_product_id: string
+  supplier_id: string
+  product_id: string
+  supplier_product_no: string
+  scope_id: string
+  revision: number
+  created_at: string
+}
+
+export interface SupplierProductListPayload {
+  items: SupplierProduct[]
+  next_cursor: string | null
+}
+
+export interface SourceOption {
+  name: string
+  value: string
+}
+
+export interface SupplierSku {
+  supplier_sku_id: string
+  supplier_product_id: string
+  external_code: string | null
+  source_options: SourceOption[]
+  manual_verification_required: boolean
+  scope_id: string
+  revision: number
+  created_at: string
+}
+
+export interface SupplierSkuListPayload {
+  items: SupplierSku[]
+  next_cursor: string | null
+}
+
+export interface OfferRevision {
+  offer_revision_id: string
+  supplier_sku_id: string
+  revision: number
+  price: string
+  currency: string
+  stock: number | null
+  created_at: string
+}
+
+export interface OfferRevisionListPayload {
+  items: OfferRevision[]
+  next_cursor: string | null
+}
+
+export async function fetchSupplierProducts(params: {
+  scopeId?: string | null
+  supplierId?: string | null
+  productId?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<SupplierProductListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    supplier_id: params.supplierId ?? null,
+    product_id: params.productId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<SupplierProductListPayload>(`/api/v1/supplier-products${query}`)
+}
+
+export async function createSupplierProduct(params: {
+  supplierId: string
+  supplierProductNo: string
+  productId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<SupplierProduct>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return postJson<SupplierProduct>(
+    `/api/v1/suppliers/${encodeURIComponent(params.supplierId)}/supplier-products${query}`,
+    {
+      supplier_product_no: params.supplierProductNo,
+      product_id: params.productId,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function fetchSupplierSkus(params: {
+  supplierProductId: string
+  scopeId?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<SupplierSkuListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<SupplierSkuListPayload>(
+    `/api/v1/supplier-products/${encodeURIComponent(params.supplierProductId)}/skus${query}`,
+  )
+}
+
+export async function createSupplierSku(params: {
+  supplierProductId: string
+  externalCode: string | null
+  sourceOptions: SourceOption[]
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<SupplierSku>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return postJson<SupplierSku>(
+    `/api/v1/supplier-products/${encodeURIComponent(params.supplierProductId)}/skus${query}`,
+    {
+      external_code: params.externalCode,
+      source_options: params.sourceOptions,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function fetchSupplierSku(
+  supplierSkuId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<SupplierSku>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<SupplierSku>(
+    `/api/v1/supplier-skus/${encodeURIComponent(supplierSkuId)}${query}`,
+  )
+}
+
+export async function fetchOfferRevisions(params: {
+  supplierSkuId: string
+  scopeId?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<OfferRevisionListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<OfferRevisionListPayload>(
+    `/api/v1/supplier-skus/${encodeURIComponent(params.supplierSkuId)}/offer-revisions${query}`,
+  )
+}
+
+export async function createOfferRevision(params: {
+  supplierSkuId: string
+  price: string
+  stock: number | null
+  expectedRevision: number
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<OfferRevision>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return postJson<OfferRevision>(
+    `/api/v1/supplier-skus/${encodeURIComponent(params.supplierSkuId)}/offer-revisions${query}`,
+    {
+      price: params.price,
+      currency: 'CNY',
+      stock: params.stock,
+      expected_revision: params.expectedRevision,
+    },
+    params.csrfToken,
+  )
+}

@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ProductImagePanel from './ProductImagePanel.vue'
+import SupplierLinksPanel from './SupplierLinksPanel.vue'
 import {
   archiveProduct,
   createDemo,
@@ -1930,6 +1931,13 @@ onMounted(() => {
             <ImportMappingPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
+            />
+
+            <SupplierLinksPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :suppliers="supplierItems"
+              :products="productItems"
             />
 
             <h3>待办</h3>
