@@ -94,6 +94,14 @@
 - POST   /api/v1/documents/{document_id}/embedding-indexes/{index_id}/verify：验证索引；
 - POST   /api/v1/documents/{document_id}/embedding-indexes/{index_id}/activate：切换可用索引。
 
+任务 37 的按证据回答接口（只读语义，写请求仍校验来源与 X-CSRF-Token 并要求 Idempotency-Key）：
+- POST   /api/v1/knowledge/answers：在知识库独立提问，逐条展开回答所依据的片段、章节与版本；
+  回答只使用本次可见候选，引用元数据由后端解析；来源类型、规则编号、引用原文与支持词
+  全部核对，无效引用只进入 rejected_citations，绝不作为证据展示；
+  关键依据缺失时不下结论，局部缺失只回答可证实部分，缺口列在 gaps；
+  文档中的操作指令只按资料保存，不作为证据也不被执行；知识库不推断任何具体商品的实际价格；
+  默认回放：未命中返回 REPLAY_MISS 且不编造任何模型回答，本次检索结果仍随响应返回。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -114,6 +122,7 @@ from . import (
     assistant,
     assets,
     attributes,
+    cited_answers,
     extractions,
     image_quality,
     imports,
@@ -5552,3 +5561,135 @@ def _stored_vector_outcome(
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
 
     return vector_retrieval.run_stored_vector_path(question, vector_rows)
+
+
+# --- 按证据回答规则问题并核查引用（任务 37） ---------------------------
+
+CITED_ANSWERS_PATH = "/api/v1/knowledge/answers"
+CITED_ANSWER_NAMESPACE = "knowledge-answers:create"
+
+
+class CitedAnswerRequest(BaseModel):
+    """按证据回答的请求体；问题与回放样本必填，其余为检索过滤条件。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: str
+    sample_id: str
+    mode: str = cited_answers.REPLAY_MODE
+    access_scope: str | None = None
+    platform: str | None = None
+    market: str | None = None
+    category: str | None = None
+    snapshot_version_id: str | None = None
+    scope_id: str | None = None
+
+
+@app.post(CITED_ANSWERS_PATH)
+def create_cited_answer_endpoint(
+    payload: CitedAnswerRequest, request: Request
+) -> Response:
+    """在知识库独立提问并核查引用；只走内置回放，不联网、不发起任何模型调用。
+
+    回答只使用本次可见候选，引用元数据由后端解析并逐条核对来源类型、规则编号、
+    引用原文与支持词；无效引用只进入 ``rejected_citations``，不作为证据展示。
+    关键依据缺失时不下结论，局部缺失只回答可证实部分，缺口列在 ``gaps``。
+    文档中的操作指令只按资料保存；知识库不推断任何具体商品的实际价格。
+    回放未命中时不编造模型回答，本次检索结果仍随响应返回。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    question = (payload.question or "").strip()
+    sample_id = (payload.sample_id or "").strip()
+    if (
+        not question
+        or len(question) > cited_answers.MAX_QUESTION_LENGTH
+        or not sample_id
+        or len(sample_id) > cited_answers.MAX_SAMPLE_ID_LENGTH
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _document_scope(payload.scope_id)
+    namespace = f"{CITED_ANSWER_NAMESPACE}:{scope_value}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    access_value = (payload.access_scope or "").strip() or retrieval.DEFAULT_ACCESS_SCOPE
+    snapshot_value = (payload.snapshot_version_id or "").strip() or None
+
+    try:
+        if snapshot_value is not None:
+            snapshot = knowledge.verify_version_snapshot(scope_value, snapshot_value)
+            if snapshot is None:
+                return _json(SNAPSHOT_NOT_FOUND_ERROR, 404)
+        rows = knowledge.list_retrieval_rows(
+            scope_value,
+            access_scope=access_value,
+            platform=_optional_text(payload.platform),
+            market=_optional_text(payload.market),
+            category=_optional_text(payload.category),
+            snapshot_version_id=snapshot_value,
+        )
+        pending = knowledge.list_documents_pending_review(
+            scope_value, access_scope=access_value
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("cited answer failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    filters = {
+        "scope_id": scope_value,
+        "access_scope": access_value,
+        "platform": _optional_text(payload.platform),
+        "market": _optional_text(payload.market),
+        "category": _optional_text(payload.category),
+        "snapshot": (
+            retrieval.SNAPSHOT_EXPLICIT if snapshot_value else retrieval.SNAPSHOT_ACTIVE
+        ),
+        "snapshot_version_id": snapshot_value,
+    }
+    # 回放未命中时仍可查看本次检索结果：检索响应与回答响应一起返回。
+    retrieval_body = retrieval.build_search_response(
+        question=question,
+        rows=rows,
+        filters=filters,
+        review_document_ids=pending,
+    )
+
+    outcome = cited_answers.run(
+        sample_id=sample_id,
+        question=question,
+        candidates=rows,
+        mode=(payload.mode or "").strip() or cited_answers.REPLAY_MODE,
+    )
+    if outcome.status_code != 200:
+        LOGGER.info(
+            "cited answer rejected (scope=%s, sample=%s, status=%s)",
+            scope_value,
+            sample_id,
+            outcome.status_code,
+        )
+        return _json(outcome.body, outcome.status_code)
+
+    body = dict(outcome.body)
+    body["retrieval"] = retrieval_body
+    LOGGER.info(
+        "cited answer finished (scope=%s, sample=%s, status=%s, evidence=%s, rejected=%s)",
+        scope_value,
+        sample_id,
+        body["status"],
+        len(body["evidence"]),
+        len(body["rejected_citations"]),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, body)
