@@ -460,3 +460,24 @@ uv run pytest tests/test_supplier_links_contract.py -v
 前端面板（`apps/web/src/SupplierLinksPanel.vue`）在同一接口上展示供应商、货号、关联内部商品、人民币采购价与库存历史，未知显示为「未知」、零显示为「零」、未提供显示为「未提供」，外码缺失的规格标注「需人工核实」；前端类型检查按第 5 节执行。
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`supplier_products`、`supplier_skus` 与 `offer_revisions` 三张表由 `apps/api/migrations/versions/0012_supplier_links.py` 创建。
+
+## 21. 背包属性模板与属性草稿契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_attribute_drafts_contract.py -v
+```
+
+用内存替身替换会话、工作台、商品与草稿存储，校验直接复用 `app/attributes.py` 的真实实现，逐条断言任务 07 的接口契约：
+
+- `GET /api/v1/categories/backpack/template` 返回模板版本与恰好 5 个字段（类型、允许单位、枚举、口径、必填性与适用层级），未知版本 404（`TEMPLATE_VERSION_NOT_FOUND`）；
+- 完整草稿原样回显：高密度牛津布与聚酯纤维分列、净重 NET 与包装重量 PACKAGED 分列，草稿不改变商品档案状态；
+- 缺材质返回 200、`status=INCOMPLETE`、`missing_required` 列出字段且不补零；数值缺单位同样标为不完整且不猜测默认单位；
+- 非法枚举、非法类型、超范围、未知属性，以及枚举字段的任何单位（含 123、true、[]、{} 等非字符串单位）与数值字段的非法单位均整单拒绝，返回 422（`VALIDATION_FAILED`）并在 `field_errors` 定位到字段，原草稿保持不变；
+- 跨模板版本写入 409（`TEMPLATE_VERSION_CONFLICT`），按新模板版本查询仍返回原 `template_version` 与原值；
+- 过期修订写入 409（`REVISION_CONFLICT` 且含 `current_revision`）；相同 `Idempotency-Key` 与相同请求体重试返回原结果，相同键改体返回 409；
+- 显式 `scope_id` 按范围写入并隔离读取，跨范围 404（`DRAFT_NOT_FOUND`）；商品已归档时写入 409（`ARCHIVED_IMMUTABLE`）；未登录、缺 CSRF、来源不合法或缺幂等键分别返回 401/403/403/400。
+
+前端面板（`apps/web/src/AttributeDraftPanel.vue`）在同一接口上展示模板版本、固定字段与动态属性分区、口径、单位与必填标记，缺失项定位到具体字段并明确标注草稿；单位不预设默认值，也不改写历史输入；前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`attribute_drafts` 表由 `apps/api/migrations/versions/0013_attribute_drafts.py` 创建。

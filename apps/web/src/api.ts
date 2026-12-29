@@ -1271,3 +1271,144 @@ export async function createOfferRevision(params: {
     params.csrfToken,
   )
 }
+
+export interface AttributeTemplateField {
+  attribute_code: string
+  value_type: 'enum' | 'decimal'
+  allowed_units: string[]
+  enum_values: string[]
+  required: boolean
+  applicable_level: 'product' | 'sku'
+  definition: string
+}
+
+export interface AttributeTemplate {
+  template_id: string
+  template_version: string
+  fields: AttributeTemplateField[]
+}
+
+export interface AttributeDraftValue {
+  attribute_code: string
+  value: unknown
+  unit?: string | null
+  applicable_to?: string | null
+  source_note?: string | null
+}
+
+export interface AttributeFieldError {
+  field: string
+  code: string
+  message: string
+}
+
+export interface AttributeDraft {
+  draft_id: string
+  product_id: string
+  template_id: string
+  template_version: string
+  status: 'COMPLETE' | 'INCOMPLETE'
+  values: AttributeDraftValue[]
+  field_errors: AttributeFieldError[]
+  missing_required: string[]
+  revision: number
+  scope_id: string
+  created_at: string
+  updated_at: string
+}
+
+export type AttributeDraftOutcome =
+  | { ok: true; data: AttributeDraft }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      field_errors: AttributeFieldError[]
+    }
+
+export async function fetchAttributeTemplate(
+  version?: string | null,
+): Promise<ApiResult<AttributeTemplate>> {
+  const query = buildQuery({ version: version ?? null })
+  return getJson<AttributeTemplate>(`/api/v1/categories/backpack/template${query}`)
+}
+
+export async function fetchAttributeDraft(params: {
+  productId: string
+  scopeId?: string | null
+  version?: string | null
+}): Promise<ApiResult<AttributeDraft>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    version: params.version ?? null,
+  })
+  return getJson<AttributeDraft>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/attribute-drafts${query}`,
+  )
+}
+
+export async function putAttributeDraft(params: {
+  productId: string
+  body: {
+    template_version: string
+    expected_revision?: number
+    values: AttributeDraftValue[]
+    scope_id?: string | null
+  }
+  csrfToken: string
+  scopeId?: string | null
+  idempotencyKey?: string
+}): Promise<AttributeDraftOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/attribute-drafts${query}`,
+      {
+        method: 'PUT',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': params.idempotencyKey ?? newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(params.body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return {
+        ok: true,
+        data: payload as unknown as AttributeDraft,
+      }
+    }
+    const fieldErrors = Array.isArray(payload?.field_errors)
+      ? (payload.field_errors as AttributeFieldError[])
+      : []
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '保存草稿失败，请重试。',
+      field_errors: fieldErrors,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      field_errors: [],
+    }
+  }
+}

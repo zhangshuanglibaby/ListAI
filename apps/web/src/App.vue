@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ProductImagePanel from './ProductImagePanel.vue'
+import AttributeDraftPanel from './AttributeDraftPanel.vue'
 import SupplierLinksPanel from './SupplierLinksPanel.vue'
 import {
   archiveProduct,
@@ -1786,6 +1787,12 @@ onMounted(() => {
                   </li>
                 </ul>
               </div>
+
+              <AttributeDraftPanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+              />
 
               <ProductImagePanel
                 :product-id="productDetail.product_id"
