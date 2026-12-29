@@ -17,6 +17,12 @@
   文档视为适用通用规范，任何过滤条件下都保留；
 - 缺省只读取各文档的激活版本；历史复盘必须显式指定旧快照版本；
 - 激活前先验证新索引（目标版本必须有可用片段），验证不通过时激活版本保持不变。
+
+任务 36 的向量检索在同一个存储上读取：
+
+- 向量索引按文档与版本隔离；只有已验证并切换的索引才参与检索；
+- 内容摘要、模型或预处理版本任一变化时，旧索引不再参与检索，必须先重建并验证再切换；
+- 向量路与关键词路使用同一套范围、授权范围、版本、平台、市场与类目过滤。
 """
 
 from __future__ import annotations
@@ -32,11 +38,18 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
-from typing import Any, Iterator
+from typing import Any, Iterator, Sequence
 
 from sqlalchemy import text
 
 from .db import create_database_engine
+from .vector_retrieval import (
+    EMBEDDING_DIMENSION,
+    VectorValidationError,
+    cosine_distance,
+    validate_distance,
+    validate_vector,
+)
 
 LOGGER = logging.getLogger("listai.knowledge")
 
@@ -156,6 +169,45 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     "ON knowledge_document_chunks (version_id, chunk_index)",
 )
 
+# 向量索引与片段向量（任务 36）；与迁移 0017_knowledge_embeddings 保持一致。
+EMBEDDING_SCHEMA_STATEMENTS: tuple[str, ...] = (
+    """
+    CREATE TABLE IF NOT EXISTS knowledge_embedding_indexes (
+        index_id TEXT PRIMARY KEY,
+        scope_id TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        version_id TEXT NOT NULL,
+        model_id TEXT NOT NULL,
+        preprocessing_version TEXT NOT NULL,
+        content_digest TEXT NOT NULL,
+        dimension INTEGER NOT NULL,
+        status TEXT NOT NULL DEFAULT 'building'
+            CHECK (status IN ('building', 'verified', 'active', 'superseded', 'failed')),
+        failure_reason TEXT,
+        chunk_count INTEGER NOT NULL DEFAULT 0,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    """
+    CREATE TABLE IF NOT EXISTS knowledge_chunk_embeddings (
+        index_id TEXT NOT NULL,
+        chunk_id TEXT NOT NULL,
+        document_id TEXT NOT NULL,
+        version_id TEXT NOT NULL,
+        scope_id TEXT NOT NULL,
+        chunk_index INTEGER NOT NULL,
+        embedding vector(1024) NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        PRIMARY KEY (index_id, chunk_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_knowledge_embedding_indexes_version "
+    "ON knowledge_embedding_indexes (scope_id, version_id, status)",
+    "CREATE INDEX IF NOT EXISTS ix_knowledge_chunk_embeddings_index "
+    "ON knowledge_chunk_embeddings (index_id, chunk_index)",
+)
+
 _SCHEMA_LOCK = threading.Lock()
 _SCHEMA_READY = False
 
@@ -197,6 +249,61 @@ class DocumentParseFailedError(RuntimeError):
 
 class IndexNotVerifiedError(RuntimeError):
     """目标版本的新索引未通过验证；激活版本不得改变。"""
+
+
+class EmbeddingVectorInvalidError(RuntimeError):
+    """向量未通过维度、有限值或距离校验；不得写入任何索引。"""
+
+    def __init__(self, code: str, message: str) -> None:
+        super().__init__(message)
+        self.code = code
+        self.message = message
+
+
+class EmbeddingIndexNotFoundError(RuntimeError):
+    """指定的向量索引不存在或不属于该范围。"""
+
+
+class EmbeddingIndexNotVerifiedError(RuntimeError):
+    """向量索引未通过验证，或与当前内容、模型、预处理不一致；不得切换。"""
+
+
+class EmbeddingRevisionConflictError(RuntimeError):
+    """期望的激活向量索引与当前激活索引不一致；激活索引不得改变。"""
+
+    def __init__(self, current_active_index_id: str | None) -> None:
+        super().__init__("active embedding index conflict")
+        self.current_active_index_id = current_active_index_id
+
+
+class EmbeddingDistanceInvalidError(RuntimeError):
+    """检索返回的距离不是有限值或超出取值范围；该路结果不得使用。"""
+
+
+# --- 向量索引取值（任务 36） ------------------------------------------
+
+EMBEDDING_BUILDING_STATUS = "building"
+EMBEDDING_VERIFIED_STATUS = "verified"
+EMBEDDING_ACTIVE_STATUS = "active"
+EMBEDDING_SUPERSEDED_STATUS = "superseded"
+EMBEDDING_FAILED_STATUS = "failed"
+VALID_EMBEDDING_STATUSES: tuple[str, ...] = (
+    EMBEDDING_BUILDING_STATUS,
+    EMBEDDING_VERIFIED_STATUS,
+    EMBEDDING_ACTIVE_STATUS,
+    EMBEDDING_SUPERSEDED_STATUS,
+    EMBEDDING_FAILED_STATUS,
+)
+
+EMBEDDING_INDEX_COLUMNS = (
+    "index_id, scope_id, document_id, version_id, model_id, preprocessing_version, "
+    "content_digest, dimension, status, failure_reason, chunk_count, created_at, updated_at"
+)
+VECTOR_ROW_COLUMNS = (
+    "c.chunk_id, c.document_id, c.version_id, c.scope_id, c.chunk_index, "
+    "c.parent_section, c.content, c.language, c.source_type, c.source_url, "
+    "c.rule_number, c.term, d.title, v.version_label, e.index_id"
+)
 
 
 # --- 记录 -------------------------------------------------------------
@@ -276,6 +383,48 @@ class RetrievalRow:
     term: str | None
     document_title: str
     version_label: str
+
+
+@dataclass(frozen=True)
+class EmbeddingIndexRecord:
+    """一个版本的向量索引；只有 verified 才能切换为 active。"""
+
+    index_id: str
+    scope_id: str
+    document_id: str
+    version_id: str
+    model_id: str
+    preprocessing_version: str
+    content_digest: str
+    dimension: int
+    status: str
+    failure_reason: str | None
+    chunk_count: int
+    created_at: datetime
+    updated_at: datetime
+
+
+@dataclass(frozen=True)
+class VectorRow:
+    """一条带向量的可检索片段；向量由 pgvector 精确检索按距离排序后取出。"""
+
+    chunk_id: str
+    document_id: str
+    version_id: str
+    scope_id: str
+    chunk_index: int
+    parent_section: str
+    content: str
+    language: str
+    source_type: str
+    source_url: str | None
+    rule_number: str | None
+    term: str | None
+    document_title: str
+    version_label: str
+    index_id: str
+    vector: tuple[float, ...]
+    distance: float
 
 
 @dataclass(frozen=True)
@@ -583,6 +732,8 @@ def _prepare_schema() -> None:
             with engine.begin() as connection:
                 for statement in SCHEMA_STATEMENTS:
                     connection.execute(text(statement))
+                for statement in EMBEDDING_SCHEMA_STATEMENTS:
+                    connection.execute(text(statement))
         except Exception as exc:  # noqa: BLE001 - 统一转换为存储不可用
             raise KnowledgeStoreError("knowledge storage unavailable") from exc
         finally:
@@ -609,6 +760,11 @@ def _connection(*, write: bool) -> Iterator[Any]:
         VersionNotReadyError,
         DocumentParseFailedError,
         IndexNotVerifiedError,
+        EmbeddingVectorInvalidError,
+        EmbeddingIndexNotFoundError,
+        EmbeddingIndexNotVerifiedError,
+        EmbeddingRevisionConflictError,
+        EmbeddingDistanceInvalidError,
     ):
         raise
     except Exception as exc:  # noqa: BLE001 - 统一转换为存储不可用
@@ -1266,3 +1422,569 @@ def activate_version(
         previous_active_version_id=current,
         status=ACTIVE_STATUS,
     )
+
+
+# --- 向量索引（任务 36） ----------------------------------------------
+
+
+def embedding_index_payload(index: EmbeddingIndexRecord) -> dict[str, Any]:
+    """向量索引对象：模型、预处理版本、内容摘要、维度与状态如实回传。"""
+    return {
+        "index_id": index.index_id,
+        "scope_id": index.scope_id,
+        "document_id": index.document_id,
+        "version_id": index.version_id,
+        "model_id": index.model_id,
+        "preprocessing_version": index.preprocessing_version,
+        "content_digest": index.content_digest,
+        "dimension": int(index.dimension),
+        "status": index.status,
+        "failure_reason": index.failure_reason,
+        "chunk_count": int(index.chunk_count),
+        "created_at": _iso_utc(index.created_at),
+        "updated_at": _iso_utc(index.updated_at),
+    }
+
+
+def _row_to_embedding_index(row: Any) -> EmbeddingIndexRecord:
+    return EmbeddingIndexRecord(
+        index_id=row[0],
+        scope_id=row[1],
+        document_id=row[2],
+        version_id=row[3],
+        model_id=row[4],
+        preprocessing_version=row[5],
+        content_digest=row[6],
+        dimension=int(row[7]),
+        status=row[8],
+        failure_reason=row[9],
+        chunk_count=int(row[10]),
+        created_at=row[11],
+        updated_at=row[12],
+    )
+
+
+def _parse_vector_text(raw: Any) -> tuple[float, ...]:
+    text_value = str(raw).strip().strip("[]")
+    return tuple(float(item) for item in text_value.split(",") if item.strip())
+
+
+def _row_to_vector_row(row: Any) -> VectorRow:
+    return VectorRow(
+        chunk_id=row[0],
+        document_id=row[1],
+        version_id=row[2],
+        scope_id=row[3],
+        chunk_index=int(row[4]),
+        parent_section=row[5],
+        content=row[6],
+        language=row[7],
+        source_type=row[8],
+        source_url=row[9],
+        rule_number=row[10],
+        term=row[11],
+        document_title=row[12],
+        version_label=row[13],
+        index_id=row[14],
+        vector=_parse_vector_text(row[15]),
+        distance=float(row[16]),
+    )
+
+
+def _vector_literal(values: Sequence[float]) -> str:
+    return "[" + ",".join(repr(float(value)) for value in values) + "]"
+
+
+def _select_embedding_index(
+    connection: Any, scope_id: str, index_id: str
+) -> EmbeddingIndexRecord | None:
+    row = connection.execute(
+        text(
+            f"SELECT {EMBEDDING_INDEX_COLUMNS} FROM knowledge_embedding_indexes "
+            "WHERE index_id = :index_id AND scope_id = :scope_id"
+        ),
+        {"index_id": index_id, "scope_id": scope_id},
+    ).first()
+    if row is None:
+        return None
+    return _row_to_embedding_index(row)
+
+
+def build_embedding_index(
+    scope_id: str,
+    document_id: str,
+    version_id: str,
+    *,
+    model_id: str,
+    preprocessing_version: str,
+    vectors: dict[str, Sequence[float]],
+) -> EmbeddingIndexRecord:
+    """为一个版本重建向量索引；任何向量未通过校验时整批拒绝，不写入任何记录。
+
+    写入前逐条验证维度、有限值与非零；新索引初始为 ``building``，只有验证通过并
+    切换后才参与检索。
+    """
+    validated: dict[str, tuple[float, ...]] = {}
+    for chunk_id, values in (vectors or {}).items():
+        try:
+            validated[str(chunk_id)] = validate_vector(values)
+        except VectorValidationError as exc:
+            raise EmbeddingVectorInvalidError(exc.code, exc.message) from exc
+
+    now = datetime.now(timezone.utc)
+
+    with _connection(write=True) as connection:
+        version_row = connection.execute(
+            text(
+                f"SELECT {VERSION_COLUMNS} FROM knowledge_document_versions "
+                "WHERE version_id = :version_id AND document_id = :document_id "
+                "AND scope_id = :scope_id"
+            ),
+            {
+                "version_id": version_id,
+                "document_id": document_id,
+                "scope_id": scope_id,
+            },
+        ).first()
+        if version_row is None:
+            raise VersionNotReadyError("version not found")
+        version = _row_to_version(version_row)
+        if version.status == FAILED_STATUS:
+            raise DocumentParseFailedError("version parse failed")
+
+        index_id = f"emb-{uuid.uuid4().hex[:16]}"
+        connection.execute(
+            text(
+                "INSERT INTO knowledge_embedding_indexes (index_id, scope_id, "
+                "document_id, version_id, model_id, preprocessing_version, "
+                "content_digest, dimension, status, failure_reason, chunk_count, "
+                "created_at, updated_at) VALUES (:index_id, :scope_id, :document_id, "
+                ":version_id, :model_id, :preprocessing_version, :content_digest, "
+                ":dimension, :status, NULL, :chunk_count, :created_at, :updated_at)"
+            ),
+            {
+                "index_id": index_id,
+                "scope_id": scope_id,
+                "document_id": document_id,
+                "version_id": version_id,
+                "model_id": model_id,
+                "preprocessing_version": preprocessing_version,
+                "content_digest": version.content_digest,
+                "dimension": EMBEDDING_DIMENSION,
+                "status": EMBEDDING_BUILDING_STATUS,
+                "chunk_count": len(validated),
+                "created_at": now,
+                "updated_at": now,
+            },
+        )
+
+        for chunk_id, values in validated.items():
+            chunk_row = connection.execute(
+                text(
+                    "SELECT chunk_index FROM knowledge_document_chunks "
+                    "WHERE chunk_id = :chunk_id AND version_id = :version_id "
+                    "AND document_id = :document_id AND scope_id = :scope_id"
+                ),
+                {
+                    "chunk_id": chunk_id,
+                    "version_id": version_id,
+                    "document_id": document_id,
+                    "scope_id": scope_id,
+                },
+            ).first()
+            if chunk_row is None:
+                raise EmbeddingIndexNotVerifiedError("chunk not in version")
+            connection.execute(
+                text(
+                    "INSERT INTO knowledge_chunk_embeddings (index_id, chunk_id, "
+                    "document_id, version_id, scope_id, chunk_index, embedding, "
+                    "created_at) VALUES (:index_id, :chunk_id, :document_id, "
+                    ":version_id, :scope_id, :chunk_index, CAST(:embedding AS vector), "
+                    ":created_at)"
+                ),
+                {
+                    "index_id": index_id,
+                    "chunk_id": chunk_id,
+                    "document_id": document_id,
+                    "version_id": version_id,
+                    "scope_id": scope_id,
+                    "chunk_index": int(chunk_row[0]),
+                    "embedding": _vector_literal(values),
+                    "created_at": now,
+                },
+            )
+
+        record = _select_embedding_index(connection, scope_id, index_id)
+
+    if record is None:
+        raise KnowledgeStoreError("knowledge storage unavailable")
+    return record
+
+
+def verify_embedding_index(scope_id: str, index_id: str) -> EmbeddingIndexRecord:
+    """验证向量索引：维度、有限值、距离要求、片段覆盖与内容摘要都必须通过。
+
+    验证不通过时索引标记为 ``failed`` 并给出原因，不得切换为可用索引。
+    """
+    now = datetime.now(timezone.utc)
+
+    with _connection(write=True) as connection:
+        index = _select_embedding_index(connection, scope_id, index_id)
+        if index is None:
+            raise EmbeddingIndexNotFoundError("embedding index not found")
+
+        version_row = connection.execute(
+            text(
+                f"SELECT {VERSION_COLUMNS} FROM knowledge_document_versions "
+                "WHERE version_id = :version_id AND document_id = :document_id "
+                "AND scope_id = :scope_id"
+            ),
+            {
+                "version_id": index.version_id,
+                "document_id": index.document_id,
+                "scope_id": scope_id,
+            },
+        ).first()
+        if version_row is None:
+            raise EmbeddingIndexNotVerifiedError("version not found")
+        version = _row_to_version(version_row)
+
+        failure_reason: str | None = None
+
+        if int(index.dimension) != EMBEDDING_DIMENSION:
+            failure_reason = (
+                f"索引维度为 {index.dimension}，要求 {EMBEDDING_DIMENSION} 维"
+            )
+        elif index.content_digest != version.content_digest:
+            failure_reason = "索引内容摘要与当前版本不一致，需重建后再验证"
+        elif version.status == FAILED_STATUS:
+            failure_reason = "目标版本解析失败，不能建立向量索引"
+        else:
+            expected_rows = connection.execute(
+                text(
+                    "SELECT chunk_id FROM knowledge_document_chunks "
+                    "WHERE version_id = :version_id AND document_id = :document_id "
+                    "AND scope_id = :scope_id ORDER BY chunk_index"
+                ),
+                {
+                    "version_id": index.version_id,
+                    "document_id": index.document_id,
+                    "scope_id": scope_id,
+                },
+            ).all()
+            expected_ids = [str(row[0]) for row in expected_rows]
+
+            stored_rows = connection.execute(
+                text(
+                    "SELECT chunk_id, embedding::text FROM knowledge_chunk_embeddings "
+                    "WHERE index_id = :index_id AND scope_id = :scope_id"
+                ),
+                {"index_id": index_id, "scope_id": scope_id},
+            ).all()
+            stored: dict[str, tuple[float, ...]] = {}
+            for row in stored_rows:
+                stored[str(row[0])] = _parse_vector_text(row[1])
+
+            if not expected_ids:
+                failure_reason = "目标版本没有任何可用片段"
+            elif set(stored) != set(expected_ids):
+                failure_reason = "向量未覆盖该版本的全部片段"
+            else:
+                for chunk_id in expected_ids:
+                    try:
+                        vector = validate_vector(stored[chunk_id])
+                        # 距离要求：自身距离必须是有限值且落在取值范围内。
+                        cosine_distance(vector, vector)
+                    except VectorValidationError as exc:
+                        failure_reason = f"片段 {chunk_id} 的向量未通过校验：{exc.message}"
+                        break
+
+        status = (
+            EMBEDDING_FAILED_STATUS if failure_reason else EMBEDDING_VERIFIED_STATUS
+        )
+        connection.execute(
+            text(
+                "UPDATE knowledge_embedding_indexes SET status = :status, "
+                "failure_reason = :failure_reason, updated_at = :updated_at "
+                "WHERE index_id = :index_id AND scope_id = :scope_id"
+            ),
+            {
+                "status": status,
+                "failure_reason": failure_reason,
+                "updated_at": now,
+                "index_id": index_id,
+                "scope_id": scope_id,
+            },
+        )
+        record = _select_embedding_index(connection, scope_id, index_id)
+
+    if record is None:
+        raise KnowledgeStoreError("knowledge storage unavailable")
+    if failure_reason is not None:
+        raise EmbeddingIndexNotVerifiedError(failure_reason)
+    return record
+
+
+def activate_embedding_index(
+    scope_id: str,
+    index_id: str,
+    expected_active_index_id: str | None,
+) -> EmbeddingIndexRecord:
+    """原子切换可用向量索引；只有已验证且与当前内容一致的索引才能切换。"""
+    expected = (expected_active_index_id or "").strip() or None
+    target = (index_id or "").strip()
+    now = datetime.now(timezone.utc)
+
+    with _connection(write=True) as connection:
+        row = connection.execute(
+            text(
+                f"SELECT {EMBEDDING_INDEX_COLUMNS} FROM knowledge_embedding_indexes "
+                "WHERE index_id = :index_id AND scope_id = :scope_id FOR UPDATE"
+            ),
+            {"index_id": target, "scope_id": scope_id},
+        ).first()
+        if row is None:
+            raise EmbeddingIndexNotFoundError("embedding index not found")
+        index = _row_to_embedding_index(row)
+
+        current_row = connection.execute(
+            text(
+                f"SELECT {EMBEDDING_INDEX_COLUMNS} FROM knowledge_embedding_indexes "
+                "WHERE scope_id = :scope_id AND version_id = :version_id "
+                "AND status = :status FOR UPDATE"
+            ),
+            {
+                "scope_id": scope_id,
+                "version_id": index.version_id,
+                "status": EMBEDDING_ACTIVE_STATUS,
+            },
+        ).first()
+        current = _row_to_embedding_index(current_row) if current_row is not None else None
+        current_id = current.index_id if current is not None else None
+        if current_id != expected:
+            raise EmbeddingRevisionConflictError(current_id)
+
+        if index.status != EMBEDDING_VERIFIED_STATUS:
+            raise EmbeddingIndexNotVerifiedError("index not verified")
+
+        version_row = connection.execute(
+            text(
+                f"SELECT {VERSION_COLUMNS} FROM knowledge_document_versions "
+                "WHERE version_id = :version_id AND document_id = :document_id "
+                "AND scope_id = :scope_id"
+            ),
+            {
+                "version_id": index.version_id,
+                "document_id": index.document_id,
+                "scope_id": scope_id,
+            },
+        ).first()
+        if version_row is None:
+            raise EmbeddingIndexNotVerifiedError("version not found")
+        version = _row_to_version(version_row)
+        if index.content_digest != version.content_digest:
+            raise EmbeddingIndexNotVerifiedError(
+                "索引内容摘要与当前版本不一致，需重建并验证后再切换"
+            )
+
+        if current_id is not None and current_id != target:
+            connection.execute(
+                text(
+                    "UPDATE knowledge_embedding_indexes SET status = :status, "
+                    "updated_at = :updated_at WHERE index_id = :index_id"
+                ),
+                {
+                    "status": EMBEDDING_SUPERSEDED_STATUS,
+                    "updated_at": now,
+                    "index_id": current_id,
+                },
+            )
+        connection.execute(
+            text(
+                "UPDATE knowledge_embedding_indexes SET status = :status, "
+                "updated_at = :updated_at WHERE index_id = :index_id"
+            ),
+            {"status": EMBEDDING_ACTIVE_STATUS, "updated_at": now, "index_id": target},
+        )
+        record = _select_embedding_index(connection, scope_id, target)
+
+    if record is None:
+        raise KnowledgeStoreError("knowledge storage unavailable")
+    return record
+
+
+def _retrieval_version_clauses(
+    platform: str | None,
+    market: str | None,
+    category: str | None,
+    snapshot_version_id: str | None,
+) -> tuple[list[str], dict[str, Any]]:
+    clauses: list[str] = []
+    params: dict[str, Any] = {}
+
+    snapshot = (snapshot_version_id or "").strip()
+    if snapshot:
+        clauses.append("c.version_id = :snapshot_version_id")
+        params["snapshot_version_id"] = snapshot
+    else:
+        clauses.append("d.active_version_id IS NOT NULL")
+        clauses.append("c.version_id = d.active_version_id")
+
+    for column, value in (
+        ("platform", platform),
+        ("market", market),
+        ("category", category),
+    ):
+        candidate = (value or "").strip()
+        if not candidate:
+            continue
+        clauses.append(
+            f"(d.{column} IS NULL OR lower(d.{column}) = lower(:filter_{column}))"
+        )
+        params[f"filter_{column}"] = candidate
+
+    return clauses, params
+
+
+def search_vector_rows(
+    scope_id: str,
+    *,
+    access_scope: str,
+    query_vector: Sequence[float],
+    model_id: str,
+    preprocessing_version: str,
+    platform: str | None = None,
+    market: str | None = None,
+    category: str | None = None,
+    snapshot_version_id: str | None = None,
+    limit: int = 10,
+) -> list[VectorRow]:
+    """pgvector 精确检索：先过滤范围与版本，再按余弦距离取至多十条。
+
+    只读取已验证并切换、且模型、预处理版本与内容摘要都与当前版本一致的索引；
+    不建立也不使用任何近似索引。返回的距离必须通过有限值与取值范围校验。
+    """
+    try:
+        validated_query = validate_vector(query_vector)
+    except VectorValidationError as exc:
+        raise EmbeddingVectorInvalidError(exc.code, exc.message) from exc
+
+    clauses = [
+        "c.scope_id = :scope_id",
+        "d.scope_id = :scope_id",
+        "d.access_scope = :access_scope",
+        "v.status <> :failed_status",
+        "i.scope_id = :scope_id",
+        "i.status = :active_status",
+        "i.model_id = :model_id",
+        "i.preprocessing_version = :preprocessing_version",
+        "i.content_digest = v.content_digest",
+        "i.dimension = :dimension",
+        "e.index_id = i.index_id",
+        "e.chunk_id = c.chunk_id",
+        "e.scope_id = c.scope_id",
+    ]
+    params: dict[str, Any] = {
+        "scope_id": scope_id,
+        "access_scope": access_scope,
+        "failed_status": FAILED_STATUS,
+        "active_status": EMBEDDING_ACTIVE_STATUS,
+        "model_id": model_id,
+        "preprocessing_version": preprocessing_version,
+        "dimension": EMBEDDING_DIMENSION,
+        "query": _vector_literal(validated_query),
+        "row_limit": max(0, min(int(limit), 10)),
+    }
+    extra_clauses, extra_params = _retrieval_version_clauses(
+        platform, market, category, snapshot_version_id
+    )
+    clauses.extend(extra_clauses)
+    params.update(extra_params)
+
+    statement = (
+        f"SELECT {VECTOR_ROW_COLUMNS}, e.embedding::text, "
+        "(e.embedding <=> CAST(:query AS vector)) AS distance "
+        "FROM knowledge_chunk_embeddings e "
+        "JOIN knowledge_embedding_indexes i ON i.index_id = e.index_id "
+        "JOIN knowledge_document_chunks c "
+        "ON c.chunk_id = e.chunk_id AND c.version_id = e.version_id "
+        "JOIN knowledge_documents d "
+        "ON d.document_id = c.document_id AND d.scope_id = c.scope_id "
+        "JOIN knowledge_document_versions v "
+        "ON v.version_id = c.version_id AND v.scope_id = c.scope_id "
+        "WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY distance, c.document_id, c.version_id, c.chunk_index "
+        "LIMIT :row_limit"
+    )
+
+    with _connection(write=False) as connection:
+        rows = connection.execute(text(statement), params).all()
+
+    results: list[VectorRow] = []
+    for row in rows:
+        record = _row_to_vector_row(row)
+        try:
+            validate_distance(record.distance)
+        except VectorValidationError as exc:
+            raise EmbeddingDistanceInvalidError(exc.message) from exc
+        results.append(record)
+    return results
+
+
+def count_vector_index_states(
+    scope_id: str,
+    *,
+    access_scope: str,
+    model_id: str,
+    preprocessing_version: str,
+    platform: str | None = None,
+    market: str | None = None,
+    category: str | None = None,
+    snapshot_version_id: str | None = None,
+) -> dict[str, int]:
+    """统计可用与过期索引数量：用于区分「没有索引」与「索引需重建」。"""
+    clauses = [
+        "c.scope_id = :scope_id",
+        "d.scope_id = :scope_id",
+        "d.access_scope = :access_scope",
+        "v.status <> :failed_status",
+        "i.scope_id = :scope_id",
+        "i.version_id = c.version_id",
+    ]
+    params: dict[str, Any] = {
+        "scope_id": scope_id,
+        "access_scope": access_scope,
+        "failed_status": FAILED_STATUS,
+        "model_id": model_id,
+        "preprocessing_version": preprocessing_version,
+    }
+    extra_clauses, extra_params = _retrieval_version_clauses(
+        platform, market, category, snapshot_version_id
+    )
+    clauses.extend(extra_clauses)
+    params.update(extra_params)
+
+    statement = (
+        "SELECT count(DISTINCT i.index_id) FILTER ("
+        "WHERE i.status = :active_status AND i.model_id = :model_id "
+        "AND i.preprocessing_version = :preprocessing_version "
+        "AND i.content_digest = v.content_digest), "
+        "count(DISTINCT i.index_id) FILTER ("
+        "WHERE i.status = :active_status) "
+        "FROM knowledge_embedding_indexes i "
+        "JOIN knowledge_document_chunks c ON c.version_id = i.version_id "
+        "JOIN knowledge_documents d "
+        "ON d.document_id = c.document_id AND d.scope_id = c.scope_id "
+        "JOIN knowledge_document_versions v "
+        "ON v.version_id = c.version_id AND v.scope_id = c.scope_id "
+        "WHERE "
+        + " AND ".join(clauses)
+    )
+    params["active_status"] = EMBEDDING_ACTIVE_STATUS
+
+    with _connection(write=False) as connection:
+        row = connection.execute(text(statement), params).first()
+    if row is None:
+        return {"usable": 0, "active": 0}
+    return {"usable": int(row[0] or 0), "active": int(row[1] or 0)}

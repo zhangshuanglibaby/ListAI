@@ -85,6 +85,15 @@
   历史复盘必须显式给出旧快照版本；原问题原样保留并补充双语术语，精确字段名与规则编号优先；
   至多返回十条候选，每条含排名、命中原因与父章节；文档变化只提示复查执行规则。
 
+任务 36 的双语向量检索与 RRF 融合接口：
+- GET    /api/v1/retrieval/hybrid：比较关键词、向量与混合召回（只读，要求同源 admin 会话）；
+  两路都先过滤范围与版本，各取至多十条，按片段身份去重后做 RRF 融合，保留融合前八条，
+  最终选三至五条；重排默认关闭；离线只用预置匹配向量，无查询向量时明确退化为关键词；
+  vector_source=live 需要逐任务授权，本服务不提供任何外部连接入口；
+- POST   /api/v1/documents/{document_id}/embedding-indexes：为一个版本重建向量索引；
+- POST   /api/v1/documents/{document_id}/embedding-indexes/{index_id}/verify：验证索引；
+- POST   /api/v1/documents/{document_id}/embedding-indexes/{index_id}/activate：切换可用索引。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -120,6 +129,7 @@ from . import (
     supplier_links,
     suppliers,
     tasks,
+    vector_retrieval,
     vision_candidates,
     workspace,
 )
@@ -5097,3 +5107,448 @@ def keyword_retrieval_endpoint(
         body["total_matched"],
     )
     return _json(body, 200)
+
+
+# --- 双语向量检索与 RRF 融合（任务 36） --------------------------------
+
+HYBRID_RETRIEVAL_PATH = "/api/v1/retrieval/hybrid"
+EMBEDDING_INDEXES_PATH = "/api/v1/documents/{document_id}/embedding-indexes"
+EMBEDDING_INDEX_NAMESPACE = "documents:embedding-indexes"
+
+EMBEDDING_VECTOR_INVALID_ERROR = {
+    "code": vector_retrieval.EMBEDDING_VECTOR_INVALID_CODE,
+    "message": "向量未通过维度、有限值或距离校验，本次未写入任何索引",
+}
+EMBEDDING_INDEX_NOT_FOUND_ERROR = {
+    "code": "EMBEDDING_INDEX_NOT_FOUND",
+    "message": "指定的向量索引不存在或不属于该范围",
+}
+EMBEDDING_INDEX_NOT_VERIFIED_ERROR = {
+    "code": vector_retrieval.EMBEDDING_INDEX_NOT_VERIFIED_CODE,
+    "message": "向量索引未通过验证或与当前内容不一致，激活索引保持不变",
+}
+VECTOR_LIVE_NOT_AUTHORIZED_ERROR = {
+    "code": vector_retrieval.LIVE_NOT_AUTHORIZED_CODE,
+    "message": "真实向量请求需要逐任务授权，本次未发起任何调用",
+}
+
+
+class EmbeddingIndexBuildRequest(BaseModel):
+    """重建向量索引的请求体；向量由离线预置匹配向量按片段内容生成，不接受外部输入。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    version_id: str
+    model_id: str | None = None
+    preprocessing_version: str | None = None
+    scope_id: str | None = None
+
+
+class EmbeddingIndexActivateRequest(BaseModel):
+    """切换可用向量索引的请求体；expected_active_index_id 为期望的当前激活索引。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expected_active_index_id: str | None = None
+    scope_id: str | None = None
+
+
+@app.post(EMBEDDING_INDEXES_PATH)
+def build_embedding_index_endpoint(
+    document_id: str, payload: EmbeddingIndexBuildRequest, request: Request
+) -> Response:
+    """为一个版本重建向量索引：向量来自离线预置匹配向量，不联网、不调用任何模型。
+
+    任何向量未通过维度、有限值或距离校验时整批拒绝，不写入任何索引；新索引初始为
+    building，必须先验证通过再切换。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _document_scope(payload.scope_id)
+    namespace = f"{EMBEDDING_INDEX_NAMESPACE}:{scope_value}:{document_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    version_id = (payload.version_id or "").strip()
+    if not version_id:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    model_id = (payload.model_id or "").strip() or vector_retrieval.EMBEDDING_MODEL_ID
+    preprocessing_version = (
+        (payload.preprocessing_version or "").strip()
+        or vector_retrieval.DEFAULT_PREPROCESSING_VERSION
+    )
+
+    try:
+        version = knowledge.get_version(scope_value, document_id, version_id)
+        if version is None:
+            return _json(VERSION_NOT_READY_ERROR, 409)
+        records: list[Any] = []
+        chunk_cursor: str | None = None
+        while True:
+            page, chunk_cursor = knowledge.list_chunks(
+                scope_value,
+                document_id,
+                version_id,
+                chunk_cursor,
+                knowledge.MAX_LIMIT,
+            )
+            records.extend(page)
+            if not chunk_cursor:
+                break
+        vectors: dict[str, list[float]] = {}
+        for record in records:
+            vector = vector_retrieval.preset_matching_vector(record.content)
+            if vector is None:
+                continue
+            vectors[record.chunk_id] = list(vector)
+        index = knowledge.build_embedding_index(
+            scope_value,
+            document_id,
+            version_id,
+            model_id=model_id,
+            preprocessing_version=preprocessing_version,
+            vectors=vectors,
+        )
+    except knowledge.EmbeddingVectorInvalidError as exc:
+        LOGGER.info("embedding index build rejected: vector validation failed")
+        return _json(
+            {**EMBEDDING_VECTOR_INVALID_ERROR, "reason_code": exc.code}, 422
+        )
+    except knowledge.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except knowledge.VersionNotReadyError:
+        return _json(VERSION_NOT_READY_ERROR, 409)
+    except knowledge.DocumentParseFailedError:
+        return _json({**DOCUMENT_PARSE_FAILED_ERROR, "document_id": document_id}, 409)
+    except knowledge.EmbeddingIndexNotVerifiedError:
+        return _json(
+            {**EMBEDDING_INDEX_NOT_VERIFIED_ERROR, "document_id": document_id}, 409
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("embedding index build failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    body = knowledge.embedding_index_payload(index)
+    LOGGER.info(
+        "embedding index built (scope=%s, document=%s, version=%s, chunks=%s)",
+        scope_value,
+        document_id,
+        version_id,
+        index.chunk_count,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, body)
+
+
+@app.post(EMBEDDING_INDEXES_PATH + "/{index_id}/verify")
+def verify_embedding_index_endpoint(
+    document_id: str, index_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """验证向量索引：维度、有限值、距离、片段覆盖与内容摘要都必须通过。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _document_scope(scope_id)
+
+    try:
+        index = knowledge.verify_embedding_index(scope_value, (index_id or "").strip())
+    except knowledge.EmbeddingIndexNotFoundError:
+        return _json(EMBEDDING_INDEX_NOT_FOUND_ERROR, 404)
+    except knowledge.EmbeddingIndexNotVerifiedError as exc:
+        LOGGER.info("embedding index verification failed")
+        return _json(
+            {
+                **EMBEDDING_INDEX_NOT_VERIFIED_ERROR,
+                "index_id": index_id,
+                "reason": str(exc),
+            },
+            409,
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("embedding index verification failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "embedding index verified (scope=%s, document=%s, index=%s)",
+        scope_value,
+        document_id,
+        index.index_id,
+    )
+    return _json(knowledge.embedding_index_payload(index), 200)
+
+
+@app.post(EMBEDDING_INDEXES_PATH + "/{index_id}/activate")
+def activate_embedding_index_endpoint(
+    document_id: str,
+    index_id: str,
+    payload: EmbeddingIndexActivateRequest,
+    request: Request,
+) -> Response:
+    """原子切换可用向量索引；未验证或与当前内容不一致的索引不得切换。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _document_scope(payload.scope_id)
+    namespace = f"{EMBEDDING_INDEX_NAMESPACE}:activate:{scope_value}:{index_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        index = knowledge.activate_embedding_index(
+            scope_value, (index_id or "").strip(), payload.expected_active_index_id
+        )
+    except knowledge.EmbeddingIndexNotFoundError:
+        return _json(EMBEDDING_INDEX_NOT_FOUND_ERROR, 404)
+    except knowledge.EmbeddingRevisionConflictError as exc:
+        LOGGER.info("embedding index activation rejected: revision conflict")
+        return _json(
+            {
+                "code": vector_retrieval.EMBEDDING_REVISION_CONFLICT_CODE,
+                "message": "可用向量索引已变化，本次切换未写入",
+                "index_id": index_id,
+                "expected_active_index_id": payload.expected_active_index_id,
+                "current_active_index_id": exc.current_active_index_id,
+            },
+            409,
+        )
+    except knowledge.EmbeddingIndexNotVerifiedError:
+        LOGGER.info("embedding index activation rejected: index not verified")
+        return _json(
+            {**EMBEDDING_INDEX_NOT_VERIFIED_ERROR, "index_id": index_id}, 409
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("embedding index activation failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    body = knowledge.embedding_index_payload(index)
+    LOGGER.info(
+        "embedding index activated (scope=%s, document=%s, index=%s)",
+        scope_value,
+        document_id,
+        index.index_id,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, body)
+
+
+@app.get(HYBRID_RETRIEVAL_PATH)
+def hybrid_retrieval_endpoint(
+    request: Request,
+    q: str | None = None,
+    scope_id: str | None = None,
+    access_scope: str | None = None,
+    platform: str | None = None,
+    market: str | None = None,
+    category: str | None = None,
+    snapshot_version_id: str | None = None,
+    vector_source: str | None = None,
+    model_id: str | None = None,
+    preprocessing_version: str | None = None,
+) -> Response:
+    """比较关键词、向量与混合召回；只读接口，要求同源 admin 会话。
+
+    两路都先过滤范围、授权范围、有效版本、平台、市场与类目，各取至多十条；按片段身份
+    去重后做 RRF 融合，保留融合前八条，最终选三至五条，可用证据不足三条时全部保留；
+    重排默认关闭。离线只使用预置匹配向量；没有查询向量时明确退化为关键词，不标作
+    混合成功；真实向量请求需要逐任务授权，本接口不提供任何外部连接入口。
+    """
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    question = (q or "").strip()
+    if not question or len(question) > retrieval.MAX_QUESTION_LENGTH:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    source_value = (vector_source or "").strip() or vector_retrieval.SOURCE_PRESET
+    if source_value not in vector_retrieval.VALID_VECTOR_SOURCES:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    # 真实向量请求需要逐任务授权；本服务不提供任何外部连接入口，一律不发起调用。
+    if source_value == vector_retrieval.SOURCE_LIVE:
+        LOGGER.info("hybrid retrieval rejected: live vector source is not authorized")
+        return _json(VECTOR_LIVE_NOT_AUTHORIZED_ERROR, 403)
+
+    scope_value = _document_scope(scope_id)
+    access_value = (access_scope or "").strip() or retrieval.DEFAULT_ACCESS_SCOPE
+    snapshot_value = (snapshot_version_id or "").strip() or None
+    model_value = (model_id or "").strip() or vector_retrieval.EMBEDDING_MODEL_ID
+    preprocessing_value = (
+        (preprocessing_version or "").strip()
+        or vector_retrieval.DEFAULT_PREPROCESSING_VERSION
+    )
+
+    try:
+        if snapshot_value is not None:
+            snapshot = knowledge.verify_version_snapshot(scope_value, snapshot_value)
+            if snapshot is None:
+                return _json(SNAPSHOT_NOT_FOUND_ERROR, 404)
+        rows = knowledge.list_retrieval_rows(
+            scope_value,
+            access_scope=access_value,
+            platform=_optional_text(platform),
+            market=_optional_text(market),
+            category=_optional_text(category),
+            snapshot_version_id=snapshot_value,
+        )
+        pending = knowledge.list_documents_pending_review(
+            scope_value, access_scope=access_value
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("hybrid retrieval failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    plan = retrieval.plan_question(question)
+    keyword_candidates, keyword_total = retrieval.rank_candidates(plan, rows)
+
+    if source_value == vector_retrieval.SOURCE_PRESET:
+        outcome = vector_retrieval.run_preset_vector_path(question, rows)
+    else:
+        outcome = _stored_vector_outcome(
+            question=question,
+            scope_value=scope_value,
+            access_value=access_value,
+            model_value=model_value,
+            preprocessing_value=preprocessing_value,
+            platform=_optional_text(platform),
+            market=_optional_text(market),
+            category=_optional_text(category),
+            snapshot_value=snapshot_value,
+        )
+        if isinstance(outcome, Response):
+            return outcome
+
+    filters = {
+        "scope_id": scope_value,
+        "access_scope": access_value,
+        "platform": _optional_text(platform),
+        "market": _optional_text(market),
+        "category": _optional_text(category),
+        "snapshot": (
+            retrieval.SNAPSHOT_EXPLICIT if snapshot_value else retrieval.SNAPSHOT_ACTIVE
+        ),
+        "snapshot_version_id": snapshot_value,
+        "vector_source": source_value,
+        "model_id": model_value,
+        "preprocessing_version": preprocessing_value,
+    }
+    body = vector_retrieval.build_hybrid_response(
+        question=plan.question,
+        expanded_terms=[term.text for term in plan.terms],
+        expanded_term_details=[
+            {
+                "term": term.text,
+                "kind": term.kind,
+                "language": term.language,
+                "source": term.source,
+            }
+            for term in plan.terms
+        ],
+        filters=filters,
+        keyword_candidates=keyword_candidates,
+        keyword_total_matched=keyword_total,
+        vector_outcome=outcome,
+        review_document_ids=pending,
+    )
+    LOGGER.info(
+        "hybrid retrieval finished (scope=%s, mode=%s, fused=%s, selected=%s)",
+        scope_value,
+        body["mode"],
+        len(body["fusion"]["items"]),
+        body["final"]["selected_count"],
+    )
+    return _json(body, 200)
+
+
+def _stored_vector_outcome(
+    *,
+    question: str,
+    scope_value: str,
+    access_value: str,
+    model_value: str,
+    preprocessing_value: str,
+    platform: str | None,
+    market: str | None,
+    category: str | None,
+    snapshot_value: str | None,
+) -> Any:
+    """已验证并切换的 pgvector 索引召回；不可用时返回明确降级结果。"""
+    query_vector = vector_retrieval.preset_matching_vector(question)
+    if query_vector is None:
+        return vector_retrieval.degrade(
+            vector_retrieval.SOURCE_STORED, vector_retrieval.DEGRADE_NO_QUERY_VECTOR
+        )
+
+    try:
+        states = knowledge.count_vector_index_states(
+            scope_value,
+            access_scope=access_value,
+            model_id=model_value,
+            preprocessing_version=preprocessing_value,
+            platform=platform,
+            market=market,
+            category=category,
+            snapshot_version_id=snapshot_value,
+        )
+        if states["usable"] <= 0:
+            code = (
+                vector_retrieval.DEGRADE_INDEX_STALE
+                if states["active"] > 0
+                else vector_retrieval.DEGRADE_NO_ACTIVE_INDEX
+            )
+            return vector_retrieval.degrade(
+                vector_retrieval.SOURCE_STORED, code, query_vector_present=True
+            )
+        vector_rows = knowledge.search_vector_rows(
+            scope_value,
+            access_scope=access_value,
+            query_vector=query_vector,
+            model_id=model_value,
+            preprocessing_version=preprocessing_value,
+            platform=platform,
+            market=market,
+            category=category,
+            snapshot_version_id=snapshot_value,
+        )
+    except knowledge.EmbeddingVectorInvalidError:
+        return vector_retrieval.degrade(
+            vector_retrieval.SOURCE_STORED,
+            vector_retrieval.DEGRADE_QUERY_VECTOR_INVALID,
+            query_vector_present=True,
+        )
+    except knowledge.EmbeddingDistanceInvalidError:
+        LOGGER.error("hybrid retrieval degraded: vector distance failed validation")
+        return vector_retrieval.degrade(
+            vector_retrieval.SOURCE_STORED,
+            vector_retrieval.DEGRADE_VECTOR_UNAVAILABLE,
+            query_vector_present=True,
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("hybrid retrieval failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return vector_retrieval.run_stored_vector_path(question, vector_rows)

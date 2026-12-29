@@ -2032,3 +2032,207 @@ export async function searchKnowledgeByKeyword(params: {
   })
   return getJson<KeywordRetrievalPayload>(`/api/v1/retrieval/keyword${query}`)
 }
+
+// 双语向量检索与 RRF 融合（任务 36）：两路各取至多十条，按片段身份去重后融合，
+// 保留融合前八条，最终选三至五条；重排默认关闭；没有查询向量时明确退化为关键词。
+export interface VectorPathCandidate {
+  rank: number
+  distance: number
+  chunk_id: string
+  document_id: string
+  document_title: string | null
+  version_id: string
+  version_label: string | null
+  chunk_index: number
+  parent_section: string | null
+  rule_number: string | null
+  term: string | null
+  content: string
+  language: string
+  source_type: string
+  source_url: string | null
+}
+
+export interface VectorPathPayload {
+  source: string
+  available: boolean
+  query_vector_present: boolean
+  role: string
+  model_id: string
+  dimension: number
+  distance_metric: string
+  candidate_limit: number
+  candidates: VectorPathCandidate[]
+  rejected: { chunk_id: string; code: string; message: string }[]
+  skipped_chunks: number
+  degradation: { code: string; message: string } | null
+}
+
+export interface FusionContribution {
+  path: string
+  rank: number
+  contribution: number
+}
+
+export interface FusedItem {
+  fused_rank: number
+  fused_score: number
+  keyword_rank: number | null
+  vector_rank: number | null
+  contributions: FusionContribution[]
+  chunk_id: string
+  document_id: string
+  document_title: string | null
+  version_id: string
+  version_label: string | null
+  chunk_index: number
+  parent_section: string
+  parent_section_supplemented: boolean
+  rule_number: string | null
+  term: string | null
+  content: string
+  language: string
+  source_type: string
+  source_url: string | null
+  match_reasons?: RetrievalMatchReason[]
+}
+
+export interface HybridRetrievalPayload {
+  question: string
+  expanded_terms: string[]
+  expanded_term_details: RetrievalExpandedTerm[]
+  filters: RetrievalFilters & {
+    vector_source: string
+    model_id: string
+    preprocessing_version: string
+  }
+  mode: string
+  hybrid_succeeded: boolean
+  degradation: { code: string; message: string } | null
+  keyword: {
+    candidate_limit: number
+    total_matched: number
+    candidates: RetrievalCandidate[]
+  }
+  vector: VectorPathPayload
+  fusion: {
+    smoothing_k: number
+    rank_origin: number
+    identity: string
+    identity_fallback: string
+    fused_limit: number
+    tie_break: string[]
+    items: FusedItem[]
+  }
+  final: {
+    min_count: number
+    max_count: number
+    available_count: number
+    selected_count: number
+    insufficient_evidence: boolean
+    selection_reason: string
+    rerank: { enabled: boolean; reason: string }
+    items: FusedItem[]
+  }
+  notices: RetrievalNotice[]
+}
+
+export async function searchKnowledgeHybrid(params: {
+  question: string
+  scopeId?: string | null
+  accessScope?: string | null
+  platform?: string | null
+  market?: string | null
+  category?: string | null
+  snapshotVersionId?: string | null
+  vectorSource?: string | null
+  modelId?: string | null
+  preprocessingVersion?: string | null
+}): Promise<ApiResult<HybridRetrievalPayload>> {
+  const query = buildQuery({
+    q: params.question,
+    scope_id: params.scopeId ?? null,
+    access_scope: params.accessScope ?? null,
+    platform: params.platform ?? null,
+    market: params.market ?? null,
+    category: params.category ?? null,
+    snapshot_version_id: params.snapshotVersionId ?? null,
+    vector_source: params.vectorSource ?? null,
+    model_id: params.modelId ?? null,
+    preprocessing_version: params.preprocessingVersion ?? null,
+  })
+  return getJson<HybridRetrievalPayload>(`/api/v1/retrieval/hybrid${query}`)
+}
+
+export interface EmbeddingIndex {
+  index_id: string
+  scope_id: string
+  document_id: string
+  version_id: string
+  model_id: string
+  preprocessing_version: string
+  content_digest: string
+  dimension: number
+  status: string
+  failure_reason: string | null
+  chunk_count: number
+  created_at: string
+  updated_at: string
+}
+
+export async function buildKnowledgeEmbeddingIndex(params: {
+  documentId: string
+  versionId: string
+  modelId?: string | null
+  preprocessingVersion?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<EmbeddingIndex>> {
+  const body: Record<string, unknown> = {
+    version_id: params.versionId,
+    model_id: params.modelId ?? null,
+    preprocessing_version: params.preprocessingVersion ?? null,
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<EmbeddingIndex>(
+    `/api/v1/documents/${encodeURIComponent(params.documentId)}/embedding-indexes`,
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function verifyKnowledgeEmbeddingIndex(params: {
+  documentId: string
+  indexId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<EmbeddingIndex>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return postJson<EmbeddingIndex>(
+    `/api/v1/documents/${encodeURIComponent(params.documentId)}/embedding-indexes/${encodeURIComponent(params.indexId)}/verify${query}`,
+    {},
+    params.csrfToken,
+  )
+}
+
+export async function activateKnowledgeEmbeddingIndex(params: {
+  documentId: string
+  indexId: string
+  expectedActiveIndexId: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<EmbeddingIndex>> {
+  const body: Record<string, unknown> = {
+    expected_active_index_id: params.expectedActiveIndexId,
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<EmbeddingIndex>(
+    `/api/v1/documents/${encodeURIComponent(params.documentId)}/embedding-indexes/${encodeURIComponent(params.indexId)}/activate`,
+    body,
+    params.csrfToken,
+  )
+}
