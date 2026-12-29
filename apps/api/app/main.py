@@ -28,6 +28,13 @@
 - PATCH  /api/v1/products/{product_id}：按 expected_revision 条件更新；
 - POST   /api/v1/products/{product_id}/archive：按 expected_revision 条件归档。
 
+任务 06 的 SKU 接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/products/{product_id}/skus：登记实际存在的规格（必须带 Idempotency-Key）；
+- GET    /api/v1/products/{product_id}/skus：按范围与状态分页查询，默认只返回在册记录；
+- GET    /api/v1/skus/{sku_id}：按身份读取，已归档的仍可读取；
+- PATCH  /api/v1/skus/{sku_id}：按 expected_revision 条件更新，不改 product_id 与 internal_code；
+- POST   /api/v1/skus/{sku_id}/archive：按 expected_revision 条件归档，记录保留。
+
 任务 09 的本地资料接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
 - POST   /api/v1/assets：multipart/form-data 暂存本地资料（必须带 Idempotency-Key）；
 - GET    /api/v1/assets/{asset_id}：按身份与范围读取资料元数据；
@@ -49,7 +56,16 @@ from fastapi.exceptions import RequestValidationError
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict
 
-from . import assets, extractions, model_modes, products, suppliers, tasks, workspace
+from . import (
+    assets,
+    extractions,
+    model_modes,
+    products,
+    skus,
+    suppliers,
+    tasks,
+    workspace,
+)
 from .db import check_database
 from .login_throttle import login_throttle
 from .security import (
@@ -134,6 +150,17 @@ PRODUCT_NOT_FOUND_ERROR = {
     "message": "指定的商品不存在",
 }
 
+SKUS_PATH = "/api/v1/skus"
+SKU_CREATE_NAMESPACE = "skus:create"
+SKU_NOT_FOUND_ERROR = {"code": "SKU_NOT_FOUND", "message": "指定的 SKU 不存在"}
+SKU_INTERNAL_CODE_CONFLICT = "INTERNAL_CODE_CONFLICT"
+SKU_OPTION_CONFLICT = "SKU_OPTION_CONFLICT"
+INVALID_OPTION_CODE = "INVALID_OPTION"
+INVALID_BASIS_ERROR = {
+    "code": "INVALID_REGISTRATION_BASIS",
+    "message": "登记依据不能为空",
+}
+
 EXTRACTIONS_PATH = "/api/v1/extractions"
 EXTRACTION_CREATE_NAMESPACE = "extractions:create"
 
@@ -210,7 +237,7 @@ class _SupplierPathNormalizer:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             path = scope.get("path") or ""
-            for prefix in (SUPPLIERS_PATH, PRODUCTS_PATH):
+            for prefix in (SUPPLIERS_PATH, PRODUCTS_PATH, SKUS_PATH):
                 if (
                     path.startswith(prefix)
                     and len(path) > len(prefix)
@@ -312,6 +339,39 @@ class ProductUpdateRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     name: str | None = None
+    expected_revision: int
+    scope_id: str | None = None
+
+
+class SkuCreateRequest(BaseModel):
+    """登记 SKU 的请求体；选项由调用方给出，服务端不补建任何组合。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    options: list[Any] | None = None
+    internal_code: str | None = None
+    external_code: str | None = None
+    registration_basis: str | None = None
+    scope_id: str | None = None
+
+
+class SkuUpdateRequest(BaseModel):
+    """更新 SKU 的请求体；expected_revision 必填，product_id 与 internal_code 不可修改。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    options: list[Any] | None = None
+    external_code: str | None = None
+    registration_basis: str | None = None
+    expected_revision: int
+    scope_id: str | None = None
+
+
+class SkuArchiveRequest(BaseModel):
+    """SKU 归档请求体；expected_revision 必填。"""
+
+    model_config = ConfigDict(extra="ignore")
+
     expected_revision: int
     scope_id: str | None = None
 
@@ -457,6 +517,7 @@ async def _validation_error_handler(
     if (
         request.url.path.startswith(SUPPLIERS_PATH)
         or request.url.path.startswith(PRODUCTS_PATH)
+        or request.url.path.startswith(SKUS_PATH)
         or request.url.path.startswith(EXTRACTIONS_PATH)
         or request.url.path.startswith(TASKS_PATH)
     ):
@@ -1056,7 +1117,9 @@ def _archived_body(product_id: str, exc: products.ArchivedImmutableError) -> dic
 
 
 @app.post(PRODUCTS_PATH)
-def create_product_endpoint(payload: ProductCreateRequest, request: Request) -> Response:
+def create_product_endpoint(
+    payload: ProductCreateRequest, request: Request, scope_id: str | None = None
+) -> Response:
     """创建商品草稿；身份由服务端生成，名称不要求唯一，内部编码在范围内唯一。
 
     新建商品的档案状态固定为 DRAFT：尚未核实的商品不显示为就绪。
@@ -1084,7 +1147,8 @@ def create_product_endpoint(payload: ProductCreateRequest, request: Request) -> 
     if not internal_code or len(internal_code) > products.MAX_INTERNAL_CODE_LENGTH:
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
 
-    scope_value = _product_scope(payload.scope_id)
+    # 范围可以来自查询参数或请求体；查询参数优先，便于在另一范围建档。
+    scope_value = _product_scope(scope_id if scope_id is not None else payload.scope_id)
 
     try:
         record = products.create_product(scope_value, name, internal_code)
@@ -1281,6 +1345,426 @@ def archive_product_endpoint(
     if record is None:
         return _json(PRODUCT_NOT_FOUND_ERROR, 404)
     LOGGER.info("product archived (scope=%s)", scope_value)
+    return _finish_idempotent(
+        namespace, idem_key, fingerprint, 200, record.to_payload()
+    )
+
+
+# --- SKU 登记与销售选项（任务 06） -----------------------------------
+
+
+def _sku_scope(scope_id: str | None) -> str:
+    """SKU 请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。
+
+    SKU 记录自带 scope_id，读取与写入都按请求范围过滤：不在该范围内的 SKU
+    一律查不到（404），列表也不会混入其他范围。
+    """
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _resolve_product_own_scope(product_id: str) -> str | None:
+    """按身份查找商品所属范围；不存在或存储不可用时返回 None。
+
+    商品身份全局唯一：登记 SKU 时请求范围里查不到商品，仍要能按身份解析出该
+    商品属于哪个范围。SKU 自身的读取与写入依旧按请求范围过滤，跨范围一律查不到。
+    """
+    lookup = getattr(products, "get_product_scope", None)
+    if lookup is None:
+        return None
+    try:
+        return lookup(product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product scope lookup failed: product storage unavailable")
+        return None
+
+
+def _load_product_any_scope(product_id: str) -> tuple[Any, Response | None]:
+    """按身份读取商品（不限定范围）；不存在返回 404，存储不可用返回 503。"""
+    own_scope = _resolve_product_own_scope(product_id)
+    if own_scope is None:
+        return None, _json(PRODUCT_NOT_FOUND_ERROR, 404)
+    try:
+        product = products.get_product(own_scope, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return None, _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return None, _json(PRODUCT_NOT_FOUND_ERROR, 404)
+    return product, None
+
+
+def _invalid_option_body() -> dict[str, Any]:
+    """选项不合法的统一响应：只说明规则，不回显输入值。"""
+    return {
+        "code": INVALID_OPTION_CODE,
+        "message": "销售选项不合法：最多两个维度，名称只能是 Color 或 Size，值不能为空",
+    }
+
+
+def _sku_revision_conflict_body(
+    sku_id: str, expected_revision: int, exc: skus.RevisionConflictError
+) -> dict[str, Any]:
+    """过期修订的冲突响应：展示服务端最新修订，本次修改未写入。"""
+    return {
+        "code": REVISION_CONFLICT_CODE,
+        "message": "SKU 已被其他修改更新，本次修改未写入",
+        "sku_id": sku_id,
+        "expected_revision": expected_revision,
+        "current_revision": exc.current_revision,
+        "current": exc.current.to_payload(),
+    }
+
+
+def _sku_archived_body(sku_id: str, exc: skus.ArchivedImmutableError) -> dict[str, Any]:
+    """已归档 SKU 的拒绝响应：停止新处理，历史仍可读取。"""
+    return {
+        "code": ARCHIVED_IMMUTABLE_CODE,
+        "message": "已归档的 SKU 停止新处理",
+        "sku_id": sku_id,
+        "current_revision": exc.current_revision,
+        "current": exc.current.to_payload(),
+    }
+
+
+def _product_archived_body(product_id: str, revision: int) -> dict[str, Any]:
+    """商品已归档时，SKU 的新增与修改一律被拒。"""
+    return {
+        "code": ARCHIVED_IMMUTABLE_CODE,
+        "message": "商品已归档，停止新处理",
+        "product_id": product_id,
+        "current_revision": revision,
+    }
+
+
+@app.post(PRODUCTS_PATH + "/{product_id}/skus")
+def create_sku_endpoint(
+    product_id: str,
+    payload: SkuCreateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """登记一条实际存在的规格；不按选项笛卡尔积补建任何组合。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    # 显式范围优先；省略范围时先按当前范围解析，商品不在当前范围时再按身份回退。
+    explicit_scope = (scope_id if scope_id is not None else payload.scope_id) or ""
+    explicit_scope = explicit_scope.strip()
+    scope_value = _sku_scope(explicit_scope or None)
+    namespace = f"{SKU_CREATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _replay_idempotent(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        normalized_options = skus.normalize_options(payload.options)
+    except skus.InvalidOptionError:
+        LOGGER.info("sku creation rejected: invalid options")
+        return _json(_invalid_option_body(), 422)
+
+    basis = payload.registration_basis
+    if not isinstance(basis, str) or not basis.strip():
+        return _json(INVALID_BASIS_ERROR, 422)
+    basis = basis.strip()
+    if len(basis) > skus.MAX_BASIS_LENGTH:
+        return _json(INVALID_BASIS_ERROR, 422)
+
+    internal_code = payload.internal_code
+    if internal_code is not None and not isinstance(internal_code, str):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if isinstance(internal_code, str):
+        internal_code = internal_code.strip() or None
+        if internal_code and len(internal_code) > skus.MAX_INTERNAL_CODE_LENGTH:
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    external_code = payload.external_code
+    if external_code is not None and not isinstance(external_code, str):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if isinstance(external_code, str):
+        # 空白外部编码表示缺失：缺失状态被保留，不显示为零库存。
+        external_code = external_code.strip() or None
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        # 商品不在请求范围内时按身份解析：商品身份全局唯一，未知商品仍然 404；
+        # 显式指定范围时 SKU 登记在请求的范围内（同一内部编码与同一组合可以在
+        # 另一范围独立登记），未显式指定范围时写入仍落在商品所属范围。
+        own_scope = _resolve_product_own_scope(product_id)
+        if own_scope is None:
+            return _json(PRODUCT_NOT_FOUND_ERROR, 404)
+        if not explicit_scope:
+            scope_value = own_scope
+        try:
+            product = products.get_product(own_scope, product_id)
+        except products.ProductStoreError:
+            LOGGER.error("product lookup failed: product storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        if product is None:
+            return _json(PRODUCT_NOT_FOUND_ERROR, 404)
+    if product.archive_status == products.ARCHIVED_STATUS:
+        LOGGER.info("sku creation rejected: product is archived")
+        return _json(_product_archived_body(product_id, product.revision), 409)
+
+    try:
+        record = skus.create_sku(
+            scope_value,
+            product_id,
+            [dict(option) for option in normalized_options],
+            internal_code,
+            external_code,
+            basis,
+        )
+    except skus.InternalCodeConflictError as exc:
+        LOGGER.info("sku creation rejected: duplicate internal code")
+        return _json(
+            {
+                "code": SKU_INTERNAL_CODE_CONFLICT,
+                "message": "同一范围内已存在相同内部编码的 SKU",
+                "internal_code": exc.internal_code,
+                "scope_id": scope_value,
+            },
+            409,
+        )
+    except skus.OptionConflictError:
+        LOGGER.info("sku creation rejected: duplicate option combination")
+        return _json(
+            {
+                "code": SKU_OPTION_CONFLICT,
+                "message": "同一商品下已存在相同的规范化选项组合，本次未写入任何记录",
+                "product_id": product_id,
+            },
+            409,
+        )
+    except skus.InvalidOptionError:
+        return _json(_invalid_option_body(), 422)
+    except skus.SkuStoreError:
+        LOGGER.error("sku creation failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info("sku created (scope=%s, product=%s)", scope_value, product_id)
+    return _finish_idempotent(
+        namespace, idem_key, fingerprint, 201, record.to_payload()
+    )
+
+
+@app.get(PRODUCTS_PATH + "/{product_id}/skus")
+def list_skus_endpoint(
+    product_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    status: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围与状态分页列出该商品的 SKU；默认只返回在册（ACTIVE）记录。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = skus.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > skus.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    status_value = (status or skus.ACTIVE_STATUS).strip().upper()
+    if status_value != skus.STATUS_ALL.upper() and status_value not in skus.VALID_STATUSES:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _sku_scope(scope_id)
+
+    # 商品按身份解析：列表按请求范围过滤 SKU，不混入其他范围。
+    _product, product_error = _load_product_any_scope(product_id)
+    if product_error is not None:
+        return product_error
+
+    try:
+        items, next_cursor = skus.list_skus(
+            scope_value, product_id, status_value, cursor, limit_value
+        )
+    except skus.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except skus.SkuStoreError:
+        LOGGER.error("sku listing failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {"items": [item.to_payload() for item in items], "next_cursor": next_cursor},
+        200,
+    )
+
+
+@app.get(SKUS_PATH + "/{sku_id}")
+def read_sku_endpoint(
+    sku_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取 SKU；已归档的仍可读取，不属于请求范围返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _sku_scope(scope_id)
+
+    try:
+        record = skus.get_sku(scope_value, sku_id)
+    except skus.SkuStoreError:
+        LOGGER.error("sku lookup failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(SKU_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+@app.patch(SKUS_PATH + "/{sku_id}")
+def update_sku_endpoint(
+    sku_id: str,
+    payload: SkuUpdateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按期望修订更新选项、外部编码与登记依据；product_id 与 internal_code 不可修改。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _sku_scope(scope_id if scope_id is not None else payload.scope_id)
+
+    changes: dict[str, Any] = {}
+    if "options" in payload.model_fields_set:
+        try:
+            normalized = skus.normalize_options(payload.options)
+        except skus.InvalidOptionError:
+            LOGGER.info("sku update rejected: invalid options")
+            return _json(_invalid_option_body(), 422)
+        changes["options"] = [dict(option) for option in normalized]
+    if "external_code" in payload.model_fields_set:
+        external_code = payload.external_code
+        if external_code is not None and not isinstance(external_code, str):
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+        changes["external_code"] = (
+            external_code.strip() or None if isinstance(external_code, str) else None
+        )
+    if "registration_basis" in payload.model_fields_set:
+        basis = payload.registration_basis
+        if not isinstance(basis, str) or not basis.strip():
+            return _json(INVALID_BASIS_ERROR, 422)
+        basis = basis.strip()
+        if len(basis) > skus.MAX_BASIS_LENGTH:
+            return _json(INVALID_BASIS_ERROR, 422)
+        changes["registration_basis"] = basis
+
+    try:
+        current = skus.get_sku(scope_value, sku_id)
+    except skus.SkuStoreError:
+        LOGGER.error("sku lookup failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if current is None:
+        return _json(SKU_NOT_FOUND_ERROR, 404)
+
+    product, product_error = _load_product_any_scope(current.product_id)
+    if product_error is not None:
+        return product_error
+    if product.archive_status == products.ARCHIVED_STATUS:
+        LOGGER.info("sku update rejected: product is archived")
+        return _json(_product_archived_body(current.product_id, product.revision), 409)
+
+    try:
+        record = skus.update_sku(
+            scope_value, sku_id, payload.expected_revision, changes
+        )
+    except skus.RevisionConflictError as exc:
+        LOGGER.info("sku update rejected: revision conflict")
+        return _json(
+            _sku_revision_conflict_body(sku_id, payload.expected_revision, exc), 409
+        )
+    except skus.ArchivedImmutableError as exc:
+        LOGGER.info("sku update rejected: archived sku is immutable")
+        return _json(_sku_archived_body(sku_id, exc), 409)
+    except skus.OptionConflictError:
+        LOGGER.info("sku update rejected: duplicate option combination")
+        return _json(
+            {
+                "code": SKU_OPTION_CONFLICT,
+                "message": "同一商品下已存在相同的规范化选项组合，本次未写入任何修改",
+                "product_id": current.product_id,
+            },
+            409,
+        )
+    except skus.InvalidOptionError:
+        return _json(_invalid_option_body(), 422)
+    except skus.SkuStoreError:
+        LOGGER.error("sku update failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(SKU_NOT_FOUND_ERROR, 404)
+    LOGGER.info("sku updated (scope=%s)", scope_value)
+    return _json(record.to_payload(), 200)
+
+
+@app.post(SKUS_PATH + "/{sku_id}/archive")
+def archive_sku_endpoint(
+    sku_id: str,
+    payload: SkuArchiveRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按期望修订归档；记录保留并仍可按身份读取，同一组合可重新登记。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _sku_scope(scope_id if scope_id is not None else payload.scope_id)
+    namespace = f"skus:archive:{scope_value}:{sku_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _replay_idempotent(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        record = skus.archive_sku(scope_value, sku_id, payload.expected_revision)
+    except skus.RevisionConflictError as exc:
+        LOGGER.info("sku archive rejected: revision conflict")
+        return _json(
+            _sku_revision_conflict_body(sku_id, payload.expected_revision, exc), 409
+        )
+    except skus.ArchivedImmutableError as exc:
+        LOGGER.info("sku archive rejected: archived sku is immutable")
+        return _json(_sku_archived_body(sku_id, exc), 409)
+    except skus.SkuStoreError:
+        LOGGER.error("sku archive failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(SKU_NOT_FOUND_ERROR, 404)
+    LOGGER.info("sku archived (scope=%s)", scope_value)
     return _finish_idempotent(
         namespace, idem_key, fingerprint, 200, record.to_payload()
     )

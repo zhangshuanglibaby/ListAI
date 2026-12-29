@@ -269,3 +269,43 @@ uv run pytest tests/test_model_modes_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 行锁、租约、心跳与 Worker 进程；
 双 Worker 并发领取、重复启动、运行中停机与迟到返回的演练需要真实数据库与独立 Worker 进程。
+
+## 16. SKU 登记与销售选项契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_sku_contract.py -v
+```
+
+用内存替身替换会话、工作台、商品与 SKU 存储（选项规范化与组合键直接复用 `app/skus.py` 的真实实现），
+逐条断言任务 06 的接口契约：
+
+- `POST /api/v1/products/{product_id}/skus` 返回 201 与服务端生成的非空 `sku_id`、`product_id`、
+  `internal_code`、`external_code`、`options`、`status=ACTIVE`、`registration_basis`、`revision=1`、
+  `scope_id` 与 UTC ISO 8601 的 `created_at`/`updated_at`；缺少 `Idempotency-Key` 返回 400，
+  缺少 CSRF 或来源不合法返回 403，未登录返回 401；
+- 支持 0 项、单维与双维规格；选项值去掉首尾空白并折叠内部空白，响应固定按 Color 在前、Size 在后回显；
+  超过 2 项、名称不在白名单、值为空或同一维度重复返回 422（`code=INVALID_OPTION`）且不写入任何记录；
+- 只登记实际存在的组合：黑、灰各两号加蓝色大号共五条，列表恰好五条；未提供的蓝色小号不会被补建，
+  响应中也不含任何库存字段；
+- 同一范围内同一商品下规范化后的选项组合重复返回 409（`code=SKU_OPTION_CONFLICT`）且不写入任何记录；
+  同一范围内内部编码重复返回 409（`code=INTERNAL_CODE_CONFLICT`），省略内部编码时由服务端生成非空编码；
+- 外部编码缺失时保留为 `null`，不显示为 0 或空白；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果（同一 `sku_id`），相同键但请求体不同返回 409；
+- `GET /api/v1/products/{product_id}/skus` 默认只返回在册记录，支持 `status=ARCHIVED` 与 `status=all`，
+  按 `created_at` 与 `sku_id` 稳定排序并给出 `next_cursor`；`limit>100`、非法 `limit`、非法 `status`、
+  非法 `cursor` 返回 422；
+- `GET /api/v1/skus/{sku_id}` 已归档的仍可读取；不属于请求范围返回 404（`code=SKU_NOT_FOUND`）；
+- `PATCH /api/v1/skus/{sku_id}` 修订递增且 `sku_id`、`product_id`、`internal_code` 不变；
+  `expected_revision` 不一致返回 409（`code=REVISION_CONFLICT` 且含 `current_revision`）且不写入；
+  改后的组合与同商品另一条在册 SKU 重复返回 409（`code=SKU_OPTION_CONFLICT`）；
+- `POST /api/v1/skus/{sku_id}/archive` 返回 200、`status=ARCHIVED` 且修订递增；归档后默认列表不再包含，
+  仍可按身份读取；同一组合可重新登记为新的 `sku_id`，旧记录保留；已归档记录停止新处理；
+- 商品已归档时，新增或修改 SKU 一律返回 409（`code=ARCHIVED_IMMUTABLE`），历史仍可读取；
+- 读取与写入都限定在请求范围：跨范围读取、修改返回 404，列表不混入其他范围；
+- 商品按身份解析（身份全局唯一），SKU 的数据范围由请求决定：显式指定范围时 SKU 登记在请求范围内，
+  另一范围可以用同一内部编码与同一选项组合独立登记；未显式指定范围时 SKU 落在商品所属范围；
+  未知商品仍然 404；商品建档同时接受查询参数与请求体里的 `scope_id`，查询参数优先。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 的部分唯一索引与迁移；
+`skus` 表由 `apps/api/migrations/versions/0009_skus.py` 创建。
