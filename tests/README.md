@@ -347,3 +347,44 @@ uv run pytest tests/test_import_mapping_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`import_previews` 与 `mapping_templates`
 表由 `apps/api/migrations/versions/0010_import_mapping.py` 创建。
+
+## 18. 商品图片关联与质量检查契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_image_contract.py -v
+```
+
+用内存替身替换会话、工作台、商品、SKU 与图片关联存储；资料模块仍走真实代码，图片内容真实写入
+临时私有目录，因此尺寸探测、范围过滤与受控内容流都按真实代码路径断言：
+
+- `POST /api/v1/products/{product_id}/images` 返回 201，响应体含非空 `image_id`、`product_id`、
+  `target_type`、`sku_id`（字符串或 null）、`asset_id`、`purpose`、64 位小写十六进制 `digest`、
+  `mime_type`、`original_filename`、整数 `width` 与 `height`、布尔 `is_thumbnail`、`scope_id`、
+  `created_at` 与 `warnings` 数组；缺少 `Idempotency-Key` 返回 400，缺少 CSRF 或来源不合法返回 403，
+  未登录返回 401；
+- 同图两次上传再关联：第二次仍返回 201 且 `warnings` 含 `code=DUPLICATE_IMAGE`，原图字节不变；
+- 低分辨率图（含 PNG 与 JPEG）返回 201 且 `warnings` 含 `code=LOW_RESOLUTION`，每个警告元素都含
+  非空 `code` 与 `message`；尺寸无法辨认时尺寸保留未知，不据此填写任何事实；
+- 跨商品规格关联返回 422（`code=IMAGE_TARGET_MISMATCH`）且不写入；规格不存在返回 404
+  （`code=SKU_NOT_FOUND`）；商品或素材不存在、不属于当前范围分别返回 404
+  （`code=PRODUCT_NOT_FOUND` / `code=ASSET_NOT_FOUND`）；非图片素材返回 422（`code=ASSET_NOT_IMAGE`）
+  且不写入；
+- 一张尺寸图可以分别关联到多个规格，各自产生一条关联记录；关联前后
+  `GET /api/v1/products/{product_id}/skus` 的条数与标识完全不变（不靠图片新增规格）；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果，相同键但请求体不同返回 409
+  （`code=IDEMPOTENCY_CONFLICT`）；
+- `GET /api/v1/products/{product_id}/images` 支持 `target_type`、`sku_id`、`purpose`、`scope_id`、
+  `cursor` 与 `limit`（默认 20，最大 100，超过或非法返回 422），没有任何关联时 `items` 为空数组；
+- `DELETE /api/v1/images/{image_id}` 返回 200 与 `{"image_id": ..., "removed": true}`；移除只删除
+  这一条关联：素材仍可读取且字节不变，其他商品或规格对同一素材的关联仍然存在且可查询；
+  不存在或不属于当前范围返回 404（`code=IMAGE_NOT_FOUND`）；写操作缺少 CSRF、来源不合法或未登录
+  分别返回 403/403/401 且不删除任何关联；
+- 读取、关联与移除都限定在请求范围：跨范围一律 404，原图在别的范围同样读不到。
+
+前端面板（`apps/web/src/ProductImagePanel.vue`）在同一接口上展示原图、用途与关联范围，
+区分缩略图与原始素材，给出重复、低分辨率与缺图的补件建议，并把错配或无法识别的素材留待核对；
+前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`product_images` 表由
+`apps/api/migrations/versions/0011_product_images.py` 创建。
