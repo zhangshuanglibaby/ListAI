@@ -10,6 +10,13 @@
 - 片段按文档与版本隔离：不同文档或不同版本的片段不得混合，同名文档各自独立；
 - 解析失败（全文没有任何标题行或内容不是可解析的纯文本）时 status 为 ``failed``，
   失败原因非空，且不产生任何片段。
+
+任务 35 的关键词检索在同一个存储上读取：
+
+- 检索前过滤数据范围、授权范围、有效版本、平台、市场与类目；平台/市场/类目未标注的
+  文档视为适用通用规范，任何过滤条件下都保留；
+- 缺省只读取各文档的激活版本；历史复盘必须显式指定旧快照版本；
+- 激活前先验证新索引（目标版本必须有可用片段），验证不通过时激活版本保持不变。
 """
 
 from __future__ import annotations
@@ -77,6 +84,12 @@ VERSION_COLUMNS = (
 CHUNK_COLUMNS = (
     "chunk_id, document_id, version_id, scope_id, chunk_index, parent_section, "
     "content, language, source_type, source_url, rule_number, term, created_at"
+)
+# 检索用列：片段原文与文档标注、版本标签一起取出，过滤条件在数据库侧完成。
+RETRIEVAL_COLUMNS = (
+    "c.chunk_id, c.document_id, c.version_id, c.scope_id, c.chunk_index, "
+    "c.parent_section, c.content, c.language, c.source_type, c.source_url, "
+    "c.rule_number, c.term, d.title, v.version_label"
 )
 
 # 与迁移 0016_knowledge_documents 保持一致；使用 IF NOT EXISTS，迁移未执行时按需补建。
@@ -182,6 +195,10 @@ class DocumentParseFailedError(RuntimeError):
     """目标版本解析失败；激活版本不得改变。"""
 
 
+class IndexNotVerifiedError(RuntimeError):
+    """目标版本的新索引未通过验证；激活版本不得改变。"""
+
+
 # --- 记录 -------------------------------------------------------------
 
 
@@ -239,6 +256,26 @@ class ChunkRecord:
     rule_number: str | None
     term: str | None
     created_at: datetime
+
+
+@dataclass(frozen=True)
+class RetrievalRow:
+    """一条可检索的片段；附带文档标题与版本标签，出处信息随候选一起返回。"""
+
+    chunk_id: str
+    document_id: str
+    version_id: str
+    scope_id: str
+    chunk_index: int
+    parent_section: str
+    content: str
+    language: str
+    source_type: str
+    source_url: str | None
+    rule_number: str | None
+    term: str | None
+    document_title: str
+    version_label: str
 
 
 @dataclass(frozen=True)
@@ -571,6 +608,7 @@ def _connection(*, write: bool) -> Iterator[Any]:
         RevisionConflictError,
         VersionNotReadyError,
         DocumentParseFailedError,
+        IndexNotVerifiedError,
     ):
         raise
     except Exception as exc:  # noqa: BLE001 - 统一转换为存储不可用
@@ -629,6 +667,25 @@ def _row_to_chunk(row: Any) -> ChunkRecord:
         rule_number=row[10],
         term=row[11],
         created_at=row[12],
+    )
+
+
+def _row_to_retrieval(row: Any) -> RetrievalRow:
+    return RetrievalRow(
+        chunk_id=row[0],
+        document_id=row[1],
+        version_id=row[2],
+        scope_id=row[3],
+        chunk_index=int(row[4]),
+        parent_section=row[5],
+        content=row[6],
+        language=row[7],
+        source_type=row[8],
+        source_url=row[9],
+        rule_number=row[10],
+        term=row[11],
+        document_title=row[12],
+        version_label=row[13],
     )
 
 
@@ -983,6 +1040,113 @@ def get_chunk_by_index(
     return _row_to_chunk(row)
 
 
+def list_retrieval_rows(
+    scope_id: str,
+    *,
+    access_scope: str,
+    platform: str | None = None,
+    market: str | None = None,
+    category: str | None = None,
+    snapshot_version_id: str | None = None,
+) -> list[RetrievalRow]:
+    """按授权范围、有效版本、平台、市场与类目取出可检索片段。
+
+    - 缺省只读取各文档的激活版本；显式给出 ``snapshot_version_id`` 时只读取该旧快照；
+    - 平台、市场与类目未标注的文档视为适用通用规范，任何过滤条件下都保留；
+    - 解析失败的版本没有任何片段，天然不会出现在结果里。
+    """
+    clauses = [
+        "c.scope_id = :scope_id",
+        "d.scope_id = :scope_id",
+        "d.access_scope = :access_scope",
+        "v.status <> :failed_status",
+    ]
+    params: dict[str, Any] = {
+        "scope_id": scope_id,
+        "access_scope": access_scope,
+        "failed_status": FAILED_STATUS,
+    }
+
+    snapshot = (snapshot_version_id or "").strip()
+    if snapshot:
+        clauses.append("c.version_id = :snapshot_version_id")
+        params["snapshot_version_id"] = snapshot
+    else:
+        clauses.append("d.active_version_id IS NOT NULL")
+        clauses.append("c.version_id = d.active_version_id")
+
+    for column, value in (
+        ("platform", platform),
+        ("market", market),
+        ("category", category),
+    ):
+        candidate = (value or "").strip()
+        if not candidate:
+            continue
+        # 未标注的文档是适用通用规范，任何过滤条件下都必须保留。
+        clauses.append(
+            f"(d.{column} IS NULL OR lower(d.{column}) = lower(:filter_{column}))"
+        )
+        params[f"filter_{column}"] = candidate
+
+    statement = (
+        f"SELECT {RETRIEVAL_COLUMNS} FROM knowledge_document_chunks c "
+        "JOIN knowledge_documents d "
+        "ON d.document_id = c.document_id AND d.scope_id = c.scope_id "
+        "JOIN knowledge_document_versions v "
+        "ON v.version_id = c.version_id AND v.scope_id = c.scope_id "
+        "WHERE "
+        + " AND ".join(clauses)
+        + " ORDER BY c.document_id, c.version_id, c.chunk_index"
+    )
+
+    with _connection(write=False) as connection:
+        rows = connection.execute(text(statement), params).all()
+    return [_row_to_retrieval(row) for row in rows]
+
+
+def list_documents_pending_review(scope_id: str, *, access_scope: str) -> list[str]:
+    """列出存在比激活版本更新的待核对版本的文档；只用于提示复查执行规则。"""
+    statement = (
+        "SELECT d.document_id FROM knowledge_documents d "
+        "WHERE d.scope_id = :scope_id AND d.access_scope = :access_scope "
+        "AND EXISTS ("
+        "SELECT 1 FROM knowledge_document_versions v "
+        "WHERE v.document_id = d.document_id AND v.scope_id = d.scope_id "
+        "AND (d.active_version_id IS NULL OR v.version_number > ("
+        "SELECT va.version_number FROM knowledge_document_versions va "
+        "WHERE va.version_id = d.active_version_id AND va.scope_id = d.scope_id"
+        ")))"
+        " ORDER BY d.document_id"
+    )
+    with _connection(write=False) as connection:
+        rows = connection.execute(
+            text(statement),
+            {"scope_id": scope_id, "access_scope": access_scope},
+        ).all()
+    return [str(row[0]) for row in rows]
+
+
+def verify_version_snapshot(
+    scope_id: str, snapshot_version_id: str
+) -> VersionRecord | None:
+    """确认显式指定的旧快照版本存在且属于该范围。"""
+    candidate = (snapshot_version_id or "").strip()
+    if not candidate:
+        return None
+    with _connection(write=False) as connection:
+        row = connection.execute(
+            text(
+                f"SELECT {VERSION_COLUMNS} FROM knowledge_document_versions "
+                "WHERE version_id = :version_id AND scope_id = :scope_id"
+            ),
+            {"version_id": candidate, "scope_id": scope_id},
+        ).first()
+    if row is None:
+        return None
+    return _row_to_version(row)
+
+
 def activate_version(
     scope_id: str,
     document_id: str,
@@ -993,7 +1157,8 @@ def activate_version(
 
     文档不存在返回 None；期望版本与当前激活版本不一致抛 RevisionConflictError；
     目标版本解析失败抛 DocumentParseFailedError；目标版本不存在或尚未就绪抛
-    VersionNotReadyError。
+    VersionNotReadyError；新索引没有任何可用片段时抛 IndexNotVerifiedError。
+    切换前先验证新索引，验证通过才在同一个事务里原子切换。
     """
     expected = (expected_active_version_id or "").strip() or None
     target = (version_id or "").strip()
@@ -1039,6 +1204,22 @@ def activate_version(
             SUPERSEDED_STATUS,
         ):
             raise VersionNotReadyError("version not ready")
+
+        # 先验证新索引：没有任何可用片段的版本不得成为激活版本，激活版本保持不变。
+        chunk_count_row = connection.execute(
+            text(
+                "SELECT count(*) FROM knowledge_document_chunks "
+                "WHERE scope_id = :scope_id AND document_id = :document_id "
+                "AND version_id = :version_id"
+            ),
+            {
+                "scope_id": scope_id,
+                "document_id": document_id,
+                "version_id": target,
+            },
+        ).first()
+        if chunk_count_row is None or int(chunk_count_row[0]) <= 0:
+            raise IndexNotVerifiedError("new index has no usable chunks")
 
         now = datetime.now(timezone.utc)
         updated = connection.execute(

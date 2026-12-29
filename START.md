@@ -409,3 +409,34 @@ Worker 由该容器内的独立子进程执行（`app.serve` 拉起 `python -m a
 
     # 不需要 Docker 的契约测试
     uv run pytest tests/test_task_contract.py -v
+
+## 15. 激活知识版本并按关键词检索（任务 35）
+
+知识维护者在检索调试页用中文术语、英文字段名或规则编号查找有出处的片段；检索只读，不改写任何业务数据。
+
+### 15.1 接口契约
+
+除登录与 /api/v1/health 外，以下接口都要求同源 admin 会话；本接口为只读查询，不写任何记录。
+
+| 方法与路径 | 行为 |
+| --- | --- |
+| GET /api/v1/retrieval/keyword | 查询参数 q（必填，原问题）、scope_id、access_scope、platform、market、category、snapshot_version_id；返回 question（原问题原样保留）、expanded_terms 与 expanded_term_details（补充的双语术语）、filters、candidate_limit（固定 10）、total_matched、candidates 与 notices |
+
+- 检索前先过滤数据范围、授权范围、有效版本、平台、市场与类目；未标注平台、市场或类目的文档视为适用通用规范，任何过滤条件下都保留；
+- 缺省只检索各文档的激活版本；历史复盘必须显式给出 `snapshot_version_id`，未知的旧快照返回 404（`code=SNAPSHOT_NOT_FOUND`）；
+- 问题为空或超过 200 字符返回 422；
+- 精确规则编号与精确字段名优先于普通词命中；至多返回十条候选，每条含 `rank`、`score`、`parent_section`、`rule_number`、`term`、出处与非空 `match_reasons`；
+- 激活前先验证新索引：`POST /api/v1/documents/{document_id}/activate` 在目标版本没有任何可用片段时返回 409（`code=INDEX_NOT_VERIFIED`），已有激活版本保持不变；验证通过后在同一事务内原子切换；
+- 文档存在比激活版本更新的待核对版本时，检索响应 `notices` 给出 `EXECUTION_RULES_REVIEW_REQUIRED`，只提示复查执行规则，不改程序校验逻辑。
+
+### 15.2 页面行为
+
+检索调试页展示原问题、补充的双语术语、应用的过滤条件、排名、命中原因、父章节与出处；
+历史复盘必须显式填写旧快照版本；文档变化时提示复查执行规则。
+
+### 15.3 检索测试
+
+    # 不需要 Docker 的契约测试
+    uv run pytest tests/test_keyword_retrieval_contract.py -v
+
+检索只读取任务 34 已有的三张知识表，不新增任何表。
