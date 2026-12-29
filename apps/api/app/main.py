@@ -40,6 +40,12 @@
 - GET    /api/v1/assets/{asset_id}：按身份与范围读取资料元数据；
 - GET    /api/v1/assets/{asset_id}/content：按身份与范围返回受控内容流。
 
+任务 10 的商品图片关联接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/products/{product_id}/images：把已暂存的图片关联到款式或规格
+  （必须带 Idempotency-Key；只登记关系，不新增任何规格）；
+- GET    /api/v1/products/{product_id}/images：按范围、关联目标与用途分页查询关联记录；
+- DELETE /api/v1/images/{image_id}：移除一条关联记录，素材本身与其他关联都不受影响。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -59,9 +65,11 @@ from pydantic import BaseModel, ConfigDict
 from . import (
     assets,
     extractions,
+    image_quality,
     imports,
     mapping,
     model_modes,
+    product_images,
     products,
     skus,
     suppliers,
@@ -194,6 +202,21 @@ DEMO_HAS_ACTIVE_TASK_ERROR = {
 # 事件流最多保持的秒数：终态立即返回并关闭，非终态有界等待后关闭，由客户端重连。
 TASK_EVENTS_MAX_SECONDS = 5.0
 TASK_EVENTS_POLL_SECONDS = 0.5
+
+IMAGES_PATH = "/api/v1/images"
+IMAGE_CREATE_NAMESPACE = "product-images:create"
+IMAGE_TARGET_MISMATCH_ERROR = {
+    "code": "IMAGE_TARGET_MISMATCH",
+    "message": "指定的规格不属于该商品，关联未写入",
+}
+ASSET_NOT_IMAGE_ERROR = {
+    "code": "ASSET_NOT_IMAGE",
+    "message": "该资料不是图片，关联未写入",
+}
+IMAGE_NOT_FOUND_ERROR = {
+    "code": "IMAGE_NOT_FOUND",
+    "message": "指定的图片关联不存在",
+}
 
 ASSETS_PATH = "/api/v1/assets"
 ASSET_UPLOAD_NAMESPACE = "assets:upload"
@@ -375,6 +398,18 @@ class SkuArchiveRequest(BaseModel):
     model_config = ConfigDict(extra="ignore")
 
     expected_revision: int
+    scope_id: str | None = None
+
+
+class ProductImageCreateRequest(BaseModel):
+    """关联图片的请求体；关联范围与规格由调用方给出，服务端不补建任何规格。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_id: str
+    target_type: str
+    sku_id: str | None = None
+    purpose: str
     scope_id: str | None = None
 
 
@@ -2866,3 +2901,272 @@ def list_mapping_templates_endpoint(
         },
         200,
     )
+
+
+# --- 商品图片关联与质量检查（任务 10） ---------------------------------
+
+
+def _image_scope(scope_id: str | None) -> str:
+    """图片关联请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。"""
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _sync_asset_reference(scope_value: str, asset_id: str) -> None:
+    """关联变化后同步资料引用状态；同步失败不影响本次请求结果。"""
+    try:
+        remaining = product_images.count_asset_links(scope_value, asset_id)
+    except product_images.ImageStoreError:
+        LOGGER.warning("asset reference sync skipped: image storage unavailable")
+        return
+    try:
+        assets.mark_referenced(scope_value, asset_id, remaining > 0)
+    except assets.AssetStoreError:
+        LOGGER.warning("asset reference sync skipped: asset storage unavailable")
+
+
+@app.post(PRODUCTS_PATH + "/{product_id}/images")
+def create_product_image_endpoint(
+    product_id: str,
+    payload: ProductImageCreateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """把一份已暂存的图片关联到款式或实际规格；只登记关系，不新增任何规格。
+
+    重复与分辨率不足只给警告，不因此拒绝关联；错配、非图片与未知目标一律不写入。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    explicit_scope = (scope_id if scope_id is not None else payload.scope_id) or ""
+    scope_value = _image_scope(explicit_scope)
+    namespace = f"{IMAGE_CREATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    target_type = (payload.target_type or "").strip()
+    if target_type not in product_images.VALID_TARGET_TYPES:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    purpose = (payload.purpose or "").strip()
+    if purpose not in product_images.VALID_PURPOSES:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    raw_sku_id = payload.sku_id
+    sku_id_value = raw_sku_id.strip() if isinstance(raw_sku_id, str) else None
+    if sku_id_value == "":
+        sku_id_value = None
+    if target_type == product_images.TARGET_PRODUCT and sku_id_value is not None:
+        return _json(IMAGE_TARGET_MISMATCH_ERROR, 422)
+    if target_type == product_images.TARGET_SKU and sku_id_value is None:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    asset_id = (payload.asset_id or "").strip()
+    if not assets.is_valid_asset_id(asset_id):
+        return _json(ASSET_NOT_FOUND_ERROR, 404)
+    try:
+        asset = assets.get_asset(scope_value, asset_id)
+        data = assets.read_asset_content(asset) if asset is not None else None
+    except assets.AssetStoreError:
+        LOGGER.error("asset lookup failed: asset storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if asset is None or data is None:
+        return _json(ASSET_NOT_FOUND_ERROR, 404)
+
+    if asset.mime_type not in (assets.PNG_MIME, assets.JPEG_MIME):
+        LOGGER.info("image link rejected: asset is not an image")
+        return _json(ASSET_NOT_IMAGE_ERROR, 422)
+
+    if target_type == product_images.TARGET_SKU:
+        try:
+            sku = skus.get_sku(scope_value, sku_id_value or "")
+        except skus.SkuStoreError:
+            LOGGER.error("sku lookup failed: sku storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        if sku is None:
+            # 规格不在当前范围：按身份判断它是否属于别的商品（错配）或根本不存在。
+            lookup = getattr(skus, "get_sku_any_scope", None)
+            other = None
+            if lookup is not None:
+                try:
+                    other = lookup(sku_id_value or "")
+                except skus.SkuStoreError:
+                    LOGGER.error("sku lookup failed: sku storage unavailable")
+                    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+            if other is not None and other.product_id != product_id:
+                LOGGER.info("image link rejected: target sku belongs to another product")
+                return _json(IMAGE_TARGET_MISMATCH_ERROR, 422)
+            return _json(SKU_NOT_FOUND_ERROR, 404)
+        if sku.product_id != product_id:
+            LOGGER.info("image link rejected: target sku belongs to another product")
+            return _json(IMAGE_TARGET_MISMATCH_ERROR, 422)
+
+    digest = assets.compute_digest(data)
+    dimensions = image_quality.probe_image_dimensions(data)
+    dimensions_known = dimensions is not None
+    width, height = dimensions if dimensions is not None else (0, 0)
+
+    try:
+        duplicate = product_images.product_has_digest(scope_value, product_id, digest)
+    except product_images.ImageStoreError:
+        LOGGER.error("image duplicate check failed: image storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    warnings = image_quality.build_quality_warnings(
+        width,
+        height,
+        duplicate=duplicate,
+        dimensions_known=dimensions_known,
+    )
+
+    try:
+        record = product_images.create_image_link(
+            scope_value,
+            product_id,
+            target_type,
+            sku_id_value,
+            asset_id,
+            purpose,
+            digest,
+            asset.mime_type,
+            asset.original_filename,
+            width,
+            height,
+            warnings,
+            # 只关联原始素材：服务端不生成缩略图，缩略图不得替代原始素材。
+            False,
+        )
+    except product_images.ImageStoreError:
+        LOGGER.error("image link failed: image storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    _sync_asset_reference(scope_value, asset_id)
+    LOGGER.info(
+        "image linked (scope=%s, product=%s, target=%s, warnings=%d)",
+        scope_value,
+        product_id,
+        target_type,
+        len(warnings),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, record.to_payload())
+
+
+@app.get(PRODUCTS_PATH + "/{product_id}/images")
+def list_product_images_endpoint(
+    product_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    target_type: str | None = None,
+    sku_id: str | None = None,
+    purpose: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围与商品分页列出图片关联；没有任何关联时返回空列表，不虚构占位图。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = product_images.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > product_images.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    target_value = (target_type or "").strip() or None
+    if target_value is not None and target_value not in product_images.VALID_TARGET_TYPES:
+        return _json(INVALID_QUERY_ERROR, 422)
+    purpose_value = (purpose or "").strip() or None
+    if purpose_value is not None and purpose_value not in product_images.VALID_PURPOSES:
+        return _json(INVALID_QUERY_ERROR, 422)
+    sku_value = (sku_id or "").strip() or None
+
+    scope_value = _image_scope(scope_id)
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    try:
+        items, next_cursor = product_images.list_images(
+            scope_value,
+            product_id,
+            target_value,
+            sku_value,
+            purpose_value,
+            cursor,
+            limit_value,
+        )
+    except product_images.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except product_images.ImageStoreError:
+        LOGGER.error("image listing failed: image storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {
+            "items": [item.to_payload() for item in items],
+            "next_cursor": next_cursor,
+        },
+        200,
+    )
+
+
+@app.delete(IMAGES_PATH + "/{image_id}")
+def delete_product_image_endpoint(
+    image_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """移除一条关联记录；素材本身与其他关联都不受影响。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _image_scope(scope_id)
+
+    try:
+        record = product_images.get_image(scope_value, image_id)
+    except product_images.ImageStoreError:
+        LOGGER.error("image lookup failed: image storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(IMAGE_NOT_FOUND_ERROR, 404)
+
+    try:
+        removed = product_images.delete_image(scope_value, record.image_id)
+    except product_images.ImageStoreError:
+        LOGGER.error("image removal failed: image storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if not removed:
+        return _json(IMAGE_NOT_FOUND_ERROR, 404)
+
+    _sync_asset_reference(scope_value, record.asset_id)
+    LOGGER.info("image link removed (scope=%s, product=%s)", scope_value, record.product_id)
+    return _json({"image_id": record.image_id, "removed": True}, 200)

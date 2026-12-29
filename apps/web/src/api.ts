@@ -926,3 +926,176 @@ export async function fetchAssetContent(
     return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
   }
 }
+
+export type ProductImageTargetType = 'product' | 'sku'
+export type ProductImagePurpose = 'main' | 'detail' | 'size_chart'
+
+export interface ProductImageWarning {
+  code: string
+  message: string
+}
+
+export interface ProductImage {
+  image_id: string
+  product_id: string
+  target_type: ProductImageTargetType
+  sku_id: string | null
+  asset_id: string
+  purpose: ProductImagePurpose
+  digest: string
+  mime_type: string
+  original_filename: string
+  width: number
+  height: number
+  is_thumbnail: boolean
+  scope_id: string
+  created_at: string
+  warnings: ProductImageWarning[]
+}
+
+export interface ProductImageListPayload {
+  items: ProductImage[]
+  next_cursor: string | null
+}
+
+export interface ProductImageLinkOutcome {
+  ok: boolean
+  status: number
+  code: string
+  message: string
+  data: ProductImage | null
+}
+
+export async function fetchProductImages(params: {
+  productId: string
+  scopeId?: string | null
+  targetType?: string | null
+  skuId?: string | null
+  purpose?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<ProductImageListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    target_type: params.targetType ?? null,
+    sku_id: params.skuId ?? null,
+    purpose: params.purpose ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<ProductImageListPayload>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/images${query}`,
+  )
+}
+
+// 关联失败时保留错误码，供界面把错配或无法识别的素材留待核对，而不是静默丢弃。
+export async function createProductImageLink(params: {
+  productId: string
+  assetId: string
+  targetType: ProductImageTargetType
+  skuId?: string | null
+  purpose: ProductImagePurpose
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ProductImageLinkOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    asset_id: params.assetId,
+    target_type: params.targetType,
+    sku_id: params.targetType === 'sku' ? (params.skuId ?? null) : null,
+    purpose: params.purpose,
+  }
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/images${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return {
+        ok: true,
+        status: response.status,
+        code: '',
+        message: '',
+        data: payload as unknown as ProductImage,
+      }
+    }
+    const errorCode = payload && typeof payload.code === 'string' ? payload.code : 'unknown_error'
+    const errorMessage =
+      payload && typeof payload.message === 'string' && payload.message
+        ? payload.message
+        : '关联失败，请重试。'
+    return {
+      ok: false,
+      status: response.status,
+      code: errorCode,
+      message: errorMessage,
+      data: null,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      data: null,
+    }
+  }
+}
+
+export async function deleteProductImageLink(params: {
+  imageId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<{ image_id: string; removed: boolean }>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  try {
+    const response = await fetch(
+      `/api/v1/images/${encodeURIComponent(params.imageId)}${query}`,
+      {
+        method: 'DELETE',
+        headers: {
+          accept: 'application/json',
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      },
+    )
+    if (response.ok) {
+      return {
+        ok: true,
+        data: (await response.json()) as { image_id: string; removed: boolean },
+      }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      message: await readErrorMessage(response, '移除关联失败，请重试。'),
+    }
+  } catch {
+    return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
+  }
+}
+
+// 预览只走受认证的同源内容流：响应不含磁盘地址，也不重定向到任何外部地址。
+export function assetContentUrl(assetId: string, scopeId?: string | null): string {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return `/api/v1/assets/${encodeURIComponent(assetId)}/content${query}`
+}
