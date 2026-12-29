@@ -421,6 +421,19 @@ class FakeTasks:
             return list(events)
         return [event for event in events if int(event["id"]) > int(after_id)]
 
+    def get_last_event_id(self, task_id: str) -> int:
+        events = self.events.get((task_id or "").strip(), [])
+        return int(events[-1]["id"]) if events else 0
+
+    def get_event_history_state(
+        self, task_id: str, after_id: int | None
+    ) -> tuple[str, int]:
+        events = self.events.get((task_id or "").strip(), [])
+        max_id = int(events[-1]["id"]) if events else 0
+        if after_id is None or int(after_id) <= max_id:
+            return "ok", max_id
+        return "gap", max_id
+
     def count_by_status(self, scope_id: str) -> dict[str, int]:
         counts = {status: 0 for status in tasks_module.VALID_STATUSES}
         for record in self.rows.values():

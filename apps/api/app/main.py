@@ -200,6 +200,18 @@ TASK_PRODUCT_NOT_FOUND_ERROR = {
     "message": "指定的商品不存在",
 }
 TASK_NOT_FOUND_ERROR = {"code": "TASK_NOT_FOUND", "message": "指定的任务不存在"}
+TASK_EVENTS_INVALID_ID_ERROR = {
+    "code": "INVALID_LAST_EVENT_ID",
+    "message": "Last-Event-ID 必须是非负整数字符串",
+}
+TASK_EVENTS_GAP_ERROR = {
+    "code": "TASK_EVENTS_GAP",
+    "message": "事件游标超出当前历史，请重新读取任务快照",
+}
+TASK_EVENTS_EXPIRED_ERROR = {
+    "code": "TASK_EVENTS_EXPIRED",
+    "message": "历史事件已过期，请重新读取任务快照",
+}
 TASK_NOT_RETRYABLE_ERROR = {
     "code": "TASK_NOT_RETRYABLE",
     "message": "当前任务不可重试",
@@ -300,6 +312,7 @@ class _SupplierPathNormalizer:
                 SKUS_PATH,
                 SUPPLIER_PRODUCTS_PATH,
                 SUPPLIER_SKUS_PATH,
+                TASKS_PATH,
             ):
                 if (
                     path.startswith(prefix)
@@ -2414,23 +2427,42 @@ def read_task_endpoint(
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
     if record is None:
         return _json(TASK_NOT_FOUND_ERROR, 404)
-    return _json(record.to_payload(), 200)
+    body = record.to_payload()
+    try:
+        body["last_event_id"] = tasks.get_last_event_id(task_id)
+    except tasks.TaskStoreError:
+        LOGGER.error("task event cursor lookup failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    return _json(body, 200)
 
 
 def _sse_frame(event: dict[str, Any]) -> bytes:
-    """把一条事件编码为 SSE 帧；只带最小载荷。"""
-    data = json.dumps(event, ensure_ascii=False, sort_keys=True)
-    frame = f"id: {event['id']}\nevent: {event['type']}\ndata: {data}\n\n"
+    """把一条事件编码为 SSE 帧；data 是单行 JSON，只带最小公开载荷。"""
+    public = {
+        "id": int(event["id"]),
+        "type": str(event["type"]),
+        "revision": int(event["revision"]),
+        "trace_id": str(event["trace_id"]),
+        "task_id": str(event["task_id"]),
+        "payload": event["payload"],
+    }
+    data = json.dumps(public, ensure_ascii=False, sort_keys=True)
+    frame = f"id: {public['id']}\nevent: {public['type']}\ndata: {data}\n\n"
     return frame.encode("utf-8")
 
 
 @app.get(TASKS_PATH + "/{task_id}/events")
 def read_task_events_endpoint(
-    task_id: str, request: Request, scope_id: str | None = None
+    task_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    last_event_id: str | None = None,
 ) -> Response:
-    """任务事件流：终态立即返回全部历史并关闭连接，非终态有界等待后关闭。
+    """任务事件流：按会话与资源范围验证后补发递增事件，不写任何业务状态。
 
-    带 Last-Event-ID 重连时只补发该标识之后的事件，不重复发送，也不产生新的执行尝试。
+    带 Last-Event-ID 重连时先核对快照与历史状态：严格只接受非负整数字符串，
+    缺口或历史过期返回 409 并要求客户端重取快照；补发只发送该标识之后的事件，
+    不重复、不回退，也不产生新的执行尝试。
     """
     _token_digest, error = _authenticate(request)
     if error is not None:
@@ -2446,10 +2478,30 @@ def read_task_events_endpoint(
     if record is None:
         return _json(TASK_NOT_FOUND_ERROR, 404)
 
-    last_event_id = (request.headers.get("Last-Event-ID") or "").strip()
+    # 浏览器 EventSource 只能自动发送 Last-Event-ID 请求头；刷新页面后无法
+    # 主动设置该头，因此额外接受等价的只读查询参数作为同源重连游标。
+    cursor = request.headers.get("Last-Event-ID")
+    if cursor is None or cursor == "":
+        cursor = last_event_id
     after_id: int | None = None
-    if last_event_id.isdigit():
-        after_id = int(last_event_id)
+    if cursor is not None and cursor != "":
+        if not (cursor.isascii() and cursor.isdigit()):
+            return _json(TASK_EVENTS_INVALID_ID_ERROR, 400)
+        after_id = int(cursor)
+
+    try:
+        history_state, _max_event_id = tasks.get_event_history_state(
+            task_id, after_id
+        )
+    except tasks.TaskStoreError:
+        LOGGER.error("task event history lookup failed: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if history_state == "gap":
+        return _json({**TASK_EVENTS_GAP_ERROR, "current_revision": record.revision}, 409)
+    if history_state == "expired":
+        return _json(
+            {**TASK_EVENTS_EXPIRED_ERROR, "current_revision": record.revision}, 409
+        )
 
     def _stream() -> Iterator[bytes]:
         last_sent = after_id

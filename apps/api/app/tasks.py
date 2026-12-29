@@ -77,6 +77,28 @@ LEASE_SECONDS = 30
 HEARTBEAT_SECONDS = 5
 MAX_NOTE_LENGTH = 500
 
+# 事件历史只补发有限的公开摘要；超出窗口或历史已清理时要求客户端重取快照。
+TASK_EVENTS_RETENTION_SECONDS = 3600
+TASK_EVENTS_MAX_REPLAY = 500
+FORBIDDEN_PAYLOAD_KEYS: frozenset[str] = frozenset(
+    {
+        "password",
+        "secret",
+        "token",
+        "cookie",
+        "api_key",
+        "access_key",
+        "credential",
+        "raw_file",
+        "file_bytes",
+        "purchase_price",
+        "supplier_purchase_price",
+        "reasoning",
+        "chain_of_thought",
+        "hidden_reasoning",
+    }
+)
+
 FAILURE_TECHNICAL = "technical"
 FAILURE_INPUT_CHANGED = "input_revision_changed"
 FAILURE_PRODUCT_MISSING = "product_missing"
@@ -146,6 +168,20 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
         kind TEXT NOT NULL,
         detail TEXT NOT NULL,
         created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+    )
+    """,
+    # 入队与幂等占位在同一事务内写入；与迁移 0003_workspace_scopes 的
+    # 定义保持一致，避免只补建任务表时入队因缺少幂等表而失败。
+    """
+    CREATE TABLE IF NOT EXISTS idempotency_records (
+        id BIGSERIAL PRIMARY KEY,
+        namespace TEXT NOT NULL,
+        idem_key TEXT NOT NULL,
+        request_fingerprint TEXT NOT NULL,
+        status_code INTEGER NOT NULL,
+        response_body TEXT NOT NULL,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (namespace, idem_key)
     )
     """,
 )
@@ -573,6 +609,25 @@ def list_tasks(
     return page, next_cursor
 
 
+def _public_payload(value: Any) -> Any:
+    """只保留可公开的业务摘要，剔除凭据、原始文件、价格与推理类字段。"""
+    if isinstance(value, dict):
+        return {
+            key: _public_payload(item)
+            for key, item in value.items()
+            if str(key).lower() not in FORBIDDEN_PAYLOAD_KEYS
+        }
+    if isinstance(value, list):
+        return [_public_payload(item) for item in value]
+    return value
+
+
+def _as_utc(value: datetime) -> datetime:
+    if value.tzinfo is None:
+        value = value.replace(tzinfo=timezone.utc)
+    return value.astimezone(timezone.utc)
+
+
 def _event_payload(row: Any) -> dict[str, Any]:
     try:
         payload = json.loads(row[4])
@@ -581,38 +636,90 @@ def _event_payload(row: Any) -> dict[str, Any]:
     if not isinstance(payload, dict):
         payload = {}
     return {
-        "id": int(row[0]),
+        "id": int(row[6]),
         "type": row[1],
         "revision": int(row[2]),
         "trace_id": row[3],
         "task_id": row[5],
-        "payload": payload,
+        "payload": _public_payload(payload),
     }
 
 
+def get_last_event_id(task_id: str) -> int:
+    """当前任务的最大可见事件 id；没有事件时为 0，只增不减。"""
+    candidate = (task_id or "").strip()
+    if not candidate:
+        return 0
+    with _connection(write=False) as connection:
+        value = connection.execute(
+            text("SELECT count(*) FROM task_events WHERE task_id = :task_id"),
+            {"task_id": candidate},
+        ).scalar()
+    return int(value or 0)
+
+
+def get_event_history_state(
+    task_id: str, after_id: int | None
+) -> tuple[str, int]:
+    """核对重连游标：返回 (ok | gap | expired, 当前最大可见事件 id)。
+
+    可见事件 id 在同一任务内从 1 开始严格递增；重连游标大于当前最大 id
+    表示事件缺口，历史被清理或超出补发窗口则表示已过期，两者都要求客户端
+    重取任务快照，不回退已完成状态。
+    """
+    candidate = (task_id or "").strip()
+    if not candidate:
+        return "gap", 0
+    with _connection(write=False) as connection:
+        row = connection.execute(
+            text(
+                "SELECT count(*), min(id), max(id), min(created_at) "
+                "FROM task_events WHERE task_id = :task_id"
+            ),
+            {"task_id": candidate},
+        ).first()
+    if row is None:
+        return "gap", 0
+    count = int(row[0] or 0)
+    if after_id is None:
+        return "ok", count
+    cursor = int(after_id)
+    if cursor > count:
+        return "gap", count
+    if cursor < count:
+        compacted = count > 0 and (
+            int(row[2] or 0) - int(row[1] or 0) + 1 > count
+        )
+        oldest = row[3]
+        expired_ttl = oldest is not None and (
+            datetime.now(timezone.utc) - _as_utc(oldest)
+        ).total_seconds() > TASK_EVENTS_RETENTION_SECONDS
+        too_far = cursor > 0 and (count - cursor) > TASK_EVENTS_MAX_REPLAY
+        if compacted or expired_ttl or too_far:
+            return "expired", count
+    return "ok", count
+
+
 def list_events(task_id: str, after_id: int | None = None) -> list[dict[str, Any]]:
-    """按标识递增返回事件；after_id 存在时只返回该标识之后的事件。"""
+    """按同一任务内从 1 开始递增的可见标识返回事件；after_id 存在时只补发其后事件。"""
     candidate = (task_id or "").strip()
     if not candidate:
         return []
+    statement = (
+        "SELECT seq, event_type, revision, trace_id, payload, task_id, event_id FROM ("
+        "SELECT id AS seq, event_type, revision, trace_id, payload, task_id, "
+        "row_number() OVER (PARTITION BY task_id ORDER BY id) AS event_id "
+        "FROM task_events WHERE task_id = :task_id"
+        ") ranked "
+    )
+    params: dict[str, Any] = {"task_id": candidate}
+    if after_id is None:
+        statement += "ORDER BY event_id"
+    else:
+        statement += "WHERE event_id > :after_id ORDER BY event_id"
+        params["after_id"] = int(after_id)
     with _connection(write=False) as connection:
-        if after_id is None:
-            rows = connection.execute(
-                text(
-                    "SELECT id, event_type, revision, trace_id, payload, task_id "
-                    "FROM task_events WHERE task_id = :task_id ORDER BY id"
-                ),
-                {"task_id": candidate},
-            ).all()
-        else:
-            rows = connection.execute(
-                text(
-                    "SELECT id, event_type, revision, trace_id, payload, task_id "
-                    "FROM task_events "
-                    "WHERE task_id = :task_id AND id > :after_id ORDER BY id"
-                ),
-                {"task_id": candidate, "after_id": int(after_id)},
-            ).all()
+        rows = connection.execute(text(statement), params).all()
     return [_event_payload(row) for row in rows]
 
 

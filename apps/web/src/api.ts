@@ -774,6 +774,7 @@ export interface TaskItem {
   failure_category: string | null
   lease_until: string | null
   revision: number
+  last_event_id?: number
   created_at: string
   updated_at: string
 }
@@ -884,12 +885,16 @@ export async function cancelTask(
   )
 }
 
-// 事件流只读取已持久化的事件；断线后先取最新任务快照，再由客户端重连。
+// 事件流只读取已持久化的事件；断线后先取最新任务快照，再按快照游标重连。
 export function openTaskEvents(
   taskId: string,
   scopeId?: string | null,
+  lastEventId?: number,
 ): EventSource | null {
-  const query = buildQuery({ scope_id: scopeId ?? null })
+  const query = buildQuery({
+    scope_id: scopeId ?? null,
+    last_event_id: lastEventId && lastEventId > 0 ? lastEventId : null,
+  })
   if (typeof EventSource === 'undefined') {
     return null
   }
