@@ -1776,3 +1776,178 @@ export async function createVisionCandidates(params: {
     }
   }
 }
+
+// 知识文档、版本与结构化片段（任务 34）：三类来源如实标注，片段按文档与版本隔离。
+export type KnowledgeSourceType = 'platform_snapshot' | 'enterprise_spec' | 'domain_terms'
+
+export interface KnowledgeVersion {
+  version_id: string
+  document_id: string
+  version_number: number
+  version_label: string
+  status: string
+  content_digest: string
+  failure_reason: string | null
+  created_at: string
+  updated_at: string
+}
+
+export interface KnowledgeDocument {
+  document_id: string
+  version_id: string | null
+  status: string
+  title: string
+  source_type: KnowledgeSourceType
+  version_label: string | null
+  content_digest: string | null
+  language: string
+  platform: string | null
+  market: string | null
+  category: string | null
+  access_scope: string
+  scope_id: string
+  effective_from: string | null
+  source_url: string | null
+  failure_reason: string | null
+  active_version_id: string | null
+  created_at: string
+  updated_at: string
+  versions: KnowledgeVersion[]
+}
+
+export interface KnowledgeDocumentListPayload {
+  items: KnowledgeDocument[]
+  next_cursor: string | null
+}
+
+export interface KnowledgeChunk {
+  chunk_id: string
+  document_id: string
+  version_id: string
+  chunk_index: number
+  parent_section: string
+  content: string
+  context: { before: string; after: string }
+  language: string
+  source_type: string
+  source_url: string | null
+  rule_number: string | null
+  term: string | null
+}
+
+export interface KnowledgeChunkListPayload {
+  items: KnowledgeChunk[]
+  next_cursor: string | null
+}
+
+export interface KnowledgeActivation {
+  document_id: string
+  active_version_id: string
+  previous_active_version_id: string | null
+  status: string
+}
+
+export async function createKnowledgeDocument(params: {
+  assetId: string
+  title: string
+  sourceType: KnowledgeSourceType
+  versionLabel: string
+  language: string
+  accessScope: string
+  platform?: string | null
+  market?: string | null
+  category?: string | null
+  effectiveFrom?: string | null
+  sourceUrl?: string | null
+  documentId?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<KnowledgeDocument>> {
+  const body: Record<string, unknown> = {
+    asset_id: params.assetId,
+    title: params.title,
+    source_type: params.sourceType,
+    version_label: params.versionLabel,
+    language: params.language,
+    platform: params.platform ?? null,
+    market: params.market ?? null,
+    category: params.category ?? null,
+    access_scope: params.accessScope,
+    // 未知生效日期保持为 null，不猜测也不填入当前日期。
+    effective_from: params.effectiveFrom ?? null,
+    source_url: params.sourceUrl ?? null,
+  }
+  if (params.documentId) {
+    body.document_id = params.documentId
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<KnowledgeDocument>('/api/v1/documents', body, params.csrfToken)
+}
+
+export async function fetchKnowledgeDocuments(params: {
+  scopeId?: string | null
+  sourceType?: string | null
+  status?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<KnowledgeDocumentListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    source_type: params.sourceType ?? null,
+    status: params.status ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<KnowledgeDocumentListPayload>(`/api/v1/documents${query}`)
+}
+
+export async function fetchKnowledgeDocument(
+  documentId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<KnowledgeDocument>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<KnowledgeDocument>(
+    `/api/v1/documents/${encodeURIComponent(documentId)}${query}`,
+  )
+}
+
+export async function fetchKnowledgeChunks(params: {
+  documentId: string
+  versionId?: string | null
+  scopeId?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<KnowledgeChunkListPayload>> {
+  const query = buildQuery({
+    version_id: params.versionId ?? null,
+    scope_id: params.scopeId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<KnowledgeChunkListPayload>(
+    `/api/v1/documents/${encodeURIComponent(params.documentId)}/chunks${query}`,
+  )
+}
+
+export async function activateKnowledgeVersion(params: {
+  documentId: string
+  versionId: string
+  expectedActiveVersionId: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<KnowledgeActivation>> {
+  const body: Record<string, unknown> = {
+    version_id: params.versionId,
+    expected_active_version_id: params.expectedActiveVersionId,
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<KnowledgeActivation>(
+    `/api/v1/documents/${encodeURIComponent(params.documentId)}/activate`,
+    body,
+    params.csrfToken,
+  )
+}
