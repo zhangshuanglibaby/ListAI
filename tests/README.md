@@ -501,3 +501,40 @@ uv run pytest tests/test_assistant_contract.py -v
 前端面板（`apps/web/src/AssistantPanel.vue`）展示当前选择、版本与来源，可清除上下文，仅渲染受控卡片组件；每轮开始清空流式文本并按事件 id 去重，终态事件到达后主动关闭连接，避免答复重复与正常结束误报断线；断线时显示文字原因并提供「读取已存回复」，不重复提交模型请求。前端类型检查按第 5 节执行。
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移、浏览器流式渲染；`assistant_turns` 与 `assistant_turn_events` 表由 `apps/api/migrations/versions/0014_assistant_turns.py` 创建。
+
+## 23. 模拟美国站刊登与销售变体契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_listing_contract.py -v
+```
+
+用内存替身替换会话、工作台、商品、SKU 与刊登存储（handle 生成、变体映射与快照比较直接复用
+`app/listings.py` 的真实实现），逐条断言任务 26 的接口契约：
+
+- `POST /api/v1/products/{product_id}/listings` 返回 201，响应体含非空 `listing_id`、`product_id`（等于路径上的商品）、
+  非空 `handle`、`market="US"`、`channel="shopify_simulated"`、`status="DRAFT"`、整数 `revision` 与 `variants` 数组；
+  草稿初始允许缺售价：`price` 为 `null`，不编造任何售价；请求体为空对象或完全省略都返回 201；
+  缺少 `Idempotency-Key` 返回 400，缺少 CSRF 或来源不合法返回 403 且不创建任何刊登，未登录返回 401；
+- 同一商品在固定模拟美国市场只创建一份刊登：对同一商品再次 POST 一律返回 409（`code=LISTING_ALREADY_EXISTS`），
+  不写入任何记录，该商品的刊登列表仍然只有一条；
+- handle 稳定且站内唯一：再次读取同一刊登时 handle 与创建时完全相同；另一个商品创建的刊登 handle 与前者不同；
+- 变体与在册 SKU 一一映射：变体条数等于当前在册（ACTIVE）SKU 条数，每条变体含 `sku_id` 与 `options`，
+  选项与该 SKU 登记的选项完全一致；五规格背包（缺 Blue/Small）不会补出第六个理论组合；
+  无选项的单一规格对应空选项数组，不编造选项；
+- `GET /api/v1/products/{product_id}/listings` 返回 `{"items": [...], "next_cursor": ...}`，每项含 `listing_id`、
+  `product_id`、`handle`、`market`、`channel`、`status`、`revision`、`product_status`（取自商品档案）与
+  `variants_outdated`；商品档案状态与刊登状态分列，互不替代；
+- `GET /api/v1/listings/{listing_id}` 返回创建时的变体快照与 `variant_check_required`；刊登不存在返回 404
+  （`code=LISTING_NOT_FOUND`）；
+- 历史快照不随当前规格变化：创建后新增或归档在册 SKU，快照内容与条数完全不变；
+  当前在册 SKU 集合与快照不一致时 `variant_check_required` 与 `variants_outdated` 都为 true，一致时都为 false；
+  提示只提示核对，不自动改写快照，也不自动补建或删除变体；
+- 响应体任何层级都不出现 password、secret、token、cookie、api_key、access_key、credential、authorization、
+  shop_domain、private_key、raw_file、file_path、disk_path 这些键名。
+
+前端面板（`apps/web/src/ListingPanel.vue`）在同一接口上区分商品档案状态与刊登状态，草稿售价缺失明确标注，
+新增或归档 SKU 后提示核对变体集合；前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`listings` 表由
+`apps/api/migrations/versions/0015_listings.py` 创建。
