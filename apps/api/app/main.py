@@ -35,6 +35,11 @@
 - PATCH  /api/v1/skus/{sku_id}：按 expected_revision 条件更新，不改 product_id 与 internal_code；
 - POST   /api/v1/skus/{sku_id}/archive：按 expected_revision 条件归档，记录保留。
 
+任务 07 的背包属性接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- GET    /api/v1/categories/backpack/template：按版本读取背包属性模板（省略版本返回当前版本）；
+- PUT    /api/v1/products/{product_id}/attribute-drafts：按模板校验并保存属性草稿（必须带 Idempotency-Key）；
+- GET    /api/v1/products/{product_id}/attribute-drafts：按范围读取原样保存的草稿。
+
 任务 09 的本地资料接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
 - POST   /api/v1/assets：multipart/form-data 暂存本地资料（必须带 Idempotency-Key）；
 - GET    /api/v1/assets/{asset_id}：按身份与范围读取资料元数据；
@@ -75,6 +80,7 @@ from pydantic import BaseModel, ConfigDict
 
 from . import (
     assets,
+    attributes,
     extractions,
     image_quality,
     imports,
@@ -278,6 +284,21 @@ SUPPLIER_SKU_NOT_FOUND_ERROR = {
     "message": "指定的货源规格不存在",
 }
 
+# --- 背包属性模板与属性草稿（任务 07） ---------------------------------
+
+ATTRIBUTE_TEMPLATE_PATH = "/api/v1/categories/backpack/template"
+ATTRIBUTE_DRAFT_NAMESPACE = "attribute-drafts:put"
+TEMPLATE_VERSION_NOT_FOUND_ERROR = {
+    "code": "TEMPLATE_VERSION_NOT_FOUND",
+    "message": "指定的属性模板版本不存在",
+}
+DRAFT_NOT_FOUND_ERROR = {
+    "code": "DRAFT_NOT_FOUND",
+    "message": "指定的属性草稿不存在",
+}
+VALIDATION_FAILED_CODE = "VALIDATION_FAILED"
+TEMPLATE_VERSION_CONFLICT_CODE = "TEMPLATE_VERSION_CONFLICT"
+
 # 设置页只展示固定的模拟站点、模型模式与规则来源；不收集任何店铺凭据。
 SETTINGS_PAYLOAD: dict[str, Any] = {
     "store": {"mode": "simulated", "market": "US", "language": "en", "currency": "USD"},
@@ -313,6 +334,7 @@ class _SupplierPathNormalizer:
                 SUPPLIER_PRODUCTS_PATH,
                 SUPPLIER_SKUS_PATH,
                 TASKS_PATH,
+                ATTRIBUTE_TEMPLATE_PATH,
             ):
                 if (
                     path.startswith(prefix)
@@ -514,6 +536,17 @@ class OfferRevisionCreateRequest(BaseModel):
     currency: str
     stock: Any = None
     expected_revision: int
+    scope_id: str | None = None
+
+
+class AttributeDraftPutRequest(BaseModel):
+    """保存属性草稿的请求体；expected_revision 仅在已有草稿时必填。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    template_version: str
+    expected_revision: int | None = None
+    values: list[Any] = []
     scope_id: str | None = None
 
 
@@ -3826,3 +3859,159 @@ def list_offer_revisions_endpoint(
         {"items": [item.to_payload() for item in items], "next_cursor": next_cursor},
         200,
     )
+
+
+# --- 背包属性模板与属性草稿（任务 07） -------------------------------
+
+
+@app.get(ATTRIBUTE_TEMPLATE_PATH)
+def read_backpack_template_endpoint(
+    request: Request, version: str | None = None
+) -> Response:
+    """按版本读取背包属性模板；省略版本返回当前版本。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    template = attributes.get_template(version)
+    if template is None:
+        return _json(TEMPLATE_VERSION_NOT_FOUND_ERROR, 404)
+    return _json(template, 200)
+
+
+@app.put(PRODUCTS_PATH + "/{product_id}/attribute-drafts")
+def put_attribute_draft_endpoint(
+    product_id: str,
+    payload: AttributeDraftPutRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """保存属性草稿；不是已确认事实，不生成任何正式档案或刊登内容。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    explicit_scope = (scope_id if scope_id is not None else payload.scope_id) or ""
+    explicit_scope = explicit_scope.strip()
+    namespace = f"{ATTRIBUTE_DRAFT_NAMESPACE}:{explicit_scope or 'default'}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _replay_idempotent(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    template_version = (payload.template_version or "").strip()
+
+    product, product_error = _load_product_any_scope(product_id)
+    if product_error is not None:
+        return product_error
+    if product.archive_status == products.ARCHIVED_STATUS:
+        return _json(
+            {
+                "code": ARCHIVED_IMMUTABLE_CODE,
+                "message": "商品已归档，停止新处理",
+                "product_id": product_id,
+                "current_revision": product.revision,
+            },
+            409,
+        )
+
+    scope_value = _product_scope(explicit_scope or product.scope_id)
+    try:
+        existing = attributes.get_draft(scope_value, product_id)
+    except attributes.AttributeDraftStoreError:
+        LOGGER.error("attribute draft lookup failed: draft storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    # 已有草稿绑定其他模板版本时一律拒绝，不得静默迁移或按新版本重解释历史输入。
+    if existing is not None and existing.template_version != template_version:
+        return _json(
+            {
+                "code": TEMPLATE_VERSION_CONFLICT_CODE,
+                "message": "草稿已绑定其他模板版本，不得静默迁移或重解释历史输入",
+                "product_id": product_id,
+                "template_version": existing.template_version,
+                "current_revision": existing.revision,
+            },
+            409,
+        )
+    if attributes.get_template(template_version) is None:
+        return _json(TEMPLATE_VERSION_NOT_FOUND_ERROR, 404)
+
+    try:
+        values, missing_required, status = attributes.validate_values(payload.values)
+    except attributes.ValidationFailedError as exc:
+        return _json(
+            {
+                "code": VALIDATION_FAILED_CODE,
+                "message": "属性草稿存在非法值，本次未写入任何值",
+                "field_errors": exc.field_errors,
+            },
+            422,
+        )
+
+    try:
+        record = attributes.save_draft(
+            scope_value,
+            product_id,
+            template_version,
+            values,
+            missing_required,
+            status,
+            payload.expected_revision,
+        )
+    except attributes.TemplateVersionConflictError as exc:
+        return _json(
+            {
+                "code": TEMPLATE_VERSION_CONFLICT_CODE,
+                "message": "草稿已绑定其他模板版本，不得静默迁移或重解释历史输入",
+                "product_id": product_id,
+                "template_version": exc.current.template_version,
+                "current_revision": exc.current_revision,
+            },
+            409,
+        )
+    except attributes.RevisionConflictError as exc:
+        return _json(
+            {
+                "code": REVISION_CONFLICT_CODE,
+                "message": "属性草稿已被其他修改更新，本次修改未写入",
+                "product_id": product_id,
+                "expected_revision": payload.expected_revision,
+                "current_revision": exc.current_revision,
+            },
+            409,
+        )
+    except attributes.AttributeDraftStoreError:
+        LOGGER.error("attribute draft save failed: draft storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _finish_idempotent(namespace, idem_key, fingerprint, 200, record.to_payload())
+
+
+@app.get(PRODUCTS_PATH + "/{product_id}/attribute-drafts")
+def read_attribute_draft_endpoint(
+    product_id: str,
+    request: Request,
+    version: str | None = None,
+    scope_id: str | None = None,
+) -> Response:
+    """按范围读取原样保存的草稿；version 参数不得重解释或改写历史值。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _product_scope(scope_id)
+    try:
+        record = attributes.get_draft(scope_value, product_id)
+    except attributes.AttributeDraftStoreError:
+        LOGGER.error("attribute draft lookup failed: draft storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(DRAFT_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
