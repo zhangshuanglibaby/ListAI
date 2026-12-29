@@ -46,6 +46,17 @@
 - GET    /api/v1/products/{product_id}/images：按范围、关联目标与用途分页查询关联记录；
 - DELETE /api/v1/images/{image_id}：移除一条关联记录，素材本身与其他关联都不受影响。
 
+任务 08 的货源关联与供货修订接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/suppliers/{supplier_id}/supplier-products：按供应商与货号关联一个内部商品
+  （必须带 Idempotency-Key；同一供应商货号唯一，不同供应商同号互不合并）；
+- GET    /api/v1/supplier-products：按范围、供应商与商品分页查询货源关联；
+- POST   /api/v1/supplier-products/{supplier_product_id}/skus：登记货源规格
+  （必须带 Idempotency-Key；外码重复或选项组合冲突时拒绝）；
+- GET    /api/v1/supplier-skus/{supplier_sku_id}：按身份读取货源规格；
+- POST   /api/v1/supplier-skus/{supplier_sku_id}/offer-revisions：按期望修订追加人民币采购价与库存修订
+  （必须带 Idempotency-Key；供货变动只追加修订，库存未知与为零分开）；
+- GET    /api/v1/supplier-skus/{supplier_sku_id}/offer-revisions：按修订升序返回全部供货修订历史。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -73,6 +84,7 @@ from . import (
     product_images,
     products,
     skus,
+    supplier_links,
     suppliers,
     tasks,
     workspace,
@@ -235,6 +247,25 @@ ASSET_READ_TIMEOUT_ERROR = {
     "message": "读取上传内容超时",
 }
 
+# --- 货源关联与供货修订（任务 08） -------------------------------------
+
+SUPPLIER_PRODUCTS_PATH = "/api/v1/supplier-products"
+SUPPLIER_SKUS_PATH = "/api/v1/supplier-skus"
+SUPPLIER_PRODUCT_CREATE_NAMESPACE = "supplier-products:create"
+SUPPLIER_SKU_CREATE_NAMESPACE = "supplier-skus:create"
+OFFER_REVISION_CREATE_NAMESPACE = "offer-revisions:create"
+DUPLICATE_SUPPLIER_PRODUCT_NO_CODE = "DUPLICATE_SUPPLIER_PRODUCT_NO"
+SUPPLIER_PRODUCT_NOT_FOUND_ERROR = {
+    "code": "SUPPLIER_PRODUCT_NOT_FOUND",
+    "message": "指定的货源商品不存在",
+}
+DUPLICATE_SUPPLIER_SKU_CODE = "DUPLICATE_SUPPLIER_SKU_CODE"
+SKU_IDENTITY_CONFLICT_CODE = "SKU_IDENTITY_CONFLICT"
+SUPPLIER_SKU_NOT_FOUND_ERROR = {
+    "code": "SUPPLIER_SKU_NOT_FOUND",
+    "message": "指定的货源规格不存在",
+}
+
 # 设置页只展示固定的模拟站点、模型模式与规则来源；不收集任何店铺凭据。
 SETTINGS_PAYLOAD: dict[str, Any] = {
     "store": {"mode": "simulated", "market": "US", "language": "en", "currency": "USD"},
@@ -263,7 +294,13 @@ class _SupplierPathNormalizer:
     async def __call__(self, scope: Any, receive: Any, send: Any) -> None:
         if scope.get("type") == "http":
             path = scope.get("path") or ""
-            for prefix in (SUPPLIERS_PATH, PRODUCTS_PATH, SKUS_PATH):
+            for prefix in (
+                SUPPLIERS_PATH,
+                PRODUCTS_PATH,
+                SKUS_PATH,
+                SUPPLIER_PRODUCTS_PATH,
+                SUPPLIER_SKUS_PATH,
+            ):
                 if (
                     path.startswith(prefix)
                     and len(path) > len(prefix)
@@ -435,6 +472,38 @@ class SupplierUpdateRequest(BaseModel):
     scope_id: str | None = None
 
 
+class SupplierProductCreateRequest(BaseModel):
+    """建立货源关联的请求体；同一供应商下货号唯一，首版只关联一个内部商品。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    supplier_product_no: str
+    product_id: str
+    scope_id: str | None = None
+
+
+class SupplierSkuCreateRequest(BaseModel):
+    """登记货源规格的请求体；外码缺失时标注需人工核实，不猜测规格。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    external_code: str | None = None
+    source_options: list[Any] | None = None
+    scope_id: str | None = None
+
+
+class OfferRevisionCreateRequest(BaseModel):
+    """追加供货修订的请求体；采购价必须是十进制字符串，库存区分未知与为零。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    price: str
+    currency: str
+    stock: Any = None
+    expected_revision: int
+    scope_id: str | None = None
+
+
 def _json(payload: dict, status_code: int, headers: dict | None = None) -> JSONResponse:
     merged = {"Cache-Control": "no-store"}
     if headers:
@@ -558,6 +627,8 @@ async def _validation_error_handler(
         or request.url.path.startswith(SKUS_PATH)
         or request.url.path.startswith(EXTRACTIONS_PATH)
         or request.url.path.startswith(TASKS_PATH)
+        or request.url.path.startswith(SUPPLIER_PRODUCTS_PATH)
+        or request.url.path.startswith(SUPPLIER_SKUS_PATH)
     ):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(INVALID_REQUEST_ERROR, 400)
@@ -3304,3 +3375,402 @@ def delete_product_image_endpoint(
     _sync_asset_reference(scope_value, record.asset_id)
     LOGGER.info("image link removed (scope=%s, product=%s)", scope_value, record.product_id)
     return _json({"image_id": record.image_id, "removed": True}, 200)
+
+
+# --- 货源关联与供货修订（任务 08） -------------------------------------
+
+
+def _supplier_links_scope(scope_id: str | None) -> str:
+    """货源请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。"""
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _supplier_links_limit(raw: str | None) -> int | None:
+    """解析分页大小；默认 20，最大 100，非法返回 None。"""
+    if raw is None or not raw.strip():
+        return supplier_links.DEFAULT_LIMIT
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    if value < 1 or value > supplier_links.MAX_LIMIT:
+        return None
+    return value
+
+
+@app.post(SUPPLIERS_PATH + "/{supplier_id}/supplier-products")
+def create_supplier_product_endpoint(
+    supplier_id: str,
+    payload: SupplierProductCreateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按供应商与货号关联一个内部商品；同供应商货号唯一，不同供应商互不合并。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _supplier_links_scope(
+        scope_id if scope_id is not None else payload.scope_id
+    )
+    namespace = f"{SUPPLIER_PRODUCT_CREATE_NAMESPACE}:{scope_value}:{supplier_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    supplier_product_no = (payload.supplier_product_no or "").strip()
+    product_id = (payload.product_id or "").strip()
+    if (
+        not supplier_product_no
+        or not product_id
+        or len(supplier_product_no) > supplier_links.MAX_SUPPLIER_PRODUCT_NO_LENGTH
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    try:
+        supplier = suppliers.get_supplier(scope_value, supplier_id)
+    except suppliers.SupplierStoreError:
+        LOGGER.error("supplier lookup failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if supplier is None:
+        return _json(
+            {"code": SUPPLIER_NOT_FOUND_CODE, "message": "指定的供应商不存在"}, 404
+        )
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("product lookup failed: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    try:
+        record = supplier_links.create_supplier_product(
+            scope_value,
+            supplier.supplier_id,
+            product.product_id,
+            supplier_product_no,
+        )
+    except supplier_links.DuplicateSupplierProductNoError:
+        LOGGER.info("supplier product rejected: duplicate supplier product no")
+        return _json(
+            {
+                "code": DUPLICATE_SUPPLIER_PRODUCT_NO_CODE,
+                "message": "同一供应商下已存在相同货号，本次未写入",
+                "supplier_id": supplier.supplier_id,
+                "supplier_product_no": supplier_product_no,
+            },
+            409,
+        )
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("supplier product creation failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "supplier product created (scope=%s, supplier=%s, product=%s)",
+        scope_value,
+        supplier.supplier_id,
+        product.product_id,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, record.to_payload())
+
+
+@app.get(SUPPLIER_PRODUCTS_PATH)
+def list_supplier_products_endpoint(
+    request: Request,
+    scope_id: str | None = None,
+    supplier_id: str | None = None,
+    product_id: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围、供应商与内部商品过滤货源关联，按创建顺序稳定分页。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = _supplier_links_limit(limit)
+    if limit_value is None:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _supplier_links_scope(scope_id)
+    try:
+        items, next_cursor = supplier_links.list_supplier_products(
+            scope_value,
+            (supplier_id or "").strip() or None,
+            (product_id or "").strip() or None,
+            cursor,
+            limit_value,
+        )
+    except supplier_links.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("supplier product listing failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {"items": [item.to_payload() for item in items], "next_cursor": next_cursor},
+        200,
+    )
+
+
+@app.post(SUPPLIER_PRODUCTS_PATH + "/{supplier_product_id}/skus")
+def create_supplier_sku_endpoint(
+    supplier_product_id: str,
+    payload: SupplierSkuCreateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """按外码与实际选项登记货源规格；外码重复或组合冲突时不覆盖、不猜测规格。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _supplier_links_scope(
+        scope_id if scope_id is not None else payload.scope_id
+    )
+    namespace = f"{SUPPLIER_SKU_CREATE_NAMESPACE}:{scope_value}:{supplier_product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        supplier_product = supplier_links.get_supplier_product(
+            scope_value, supplier_product_id
+        )
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("supplier product lookup failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if supplier_product is None:
+        return _json(SUPPLIER_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    try:
+        record = supplier_links.create_supplier_sku(
+            scope_value,
+            supplier_product.supplier_product_id,
+            payload.external_code,
+            payload.source_options if payload.source_options is not None else [],
+        )
+    except supplier_links.DuplicateSupplierSkuCodeError:
+        LOGGER.info("supplier sku rejected: duplicate external code")
+        return _json(
+            {
+                "code": DUPLICATE_SUPPLIER_SKU_CODE,
+                "message": "同一货源款下已存在相同外码，本次未写入",
+                "supplier_product_id": supplier_product.supplier_product_id,
+            },
+            409,
+        )
+    except supplier_links.SkuIdentityConflictError:
+        LOGGER.info("supplier sku rejected: normalized source options conflict")
+        return _json(
+            {
+                "code": SKU_IDENTITY_CONFLICT_CODE,
+                "message": "同一货源款下已存在相同的来源选项组合，本次未写入或覆盖任何记录",
+                "supplier_product_id": supplier_product.supplier_product_id,
+            },
+            422,
+        )
+    except (
+        supplier_links.InvalidSourceOptionsError,
+        supplier_links.InvalidPriceError,
+        supplier_links.InvalidStockError,
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("supplier sku creation failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "supplier sku created (scope=%s, supplier_product=%s)",
+        scope_value,
+        supplier_product.supplier_product_id,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, record.to_payload())
+
+
+@app.get(SUPPLIER_PRODUCTS_PATH + "/{supplier_product_id}/skus")
+def list_supplier_skus_endpoint(
+    supplier_product_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围与货源款列出货源规格；不包含未提供的规格，也不虚构库存。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = _supplier_links_limit(limit)
+    if limit_value is None:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _supplier_links_scope(scope_id)
+    try:
+        supplier_product = supplier_links.get_supplier_product(
+            scope_value, supplier_product_id
+        )
+        if supplier_product is None:
+            return _json(SUPPLIER_PRODUCT_NOT_FOUND_ERROR, 404)
+        items, next_cursor = supplier_links.list_supplier_skus(
+            scope_value, supplier_product.supplier_product_id, cursor, limit_value
+        )
+    except supplier_links.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("supplier sku listing failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {"items": [item.to_payload() for item in items], "next_cursor": next_cursor},
+        200,
+    )
+
+
+@app.get(SUPPLIER_SKUS_PATH + "/{supplier_sku_id}")
+def read_supplier_sku_endpoint(
+    supplier_sku_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取货源规格；不属于请求范围返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _supplier_links_scope(scope_id)
+    try:
+        record = supplier_links.get_supplier_sku(scope_value, supplier_sku_id)
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("supplier sku lookup failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(SUPPLIER_SKU_NOT_FOUND_ERROR, 404)
+    return _json(record.to_payload(), 200)
+
+
+@app.post(SUPPLIER_SKUS_PATH + "/{supplier_sku_id}/offer-revisions")
+def create_offer_revision_endpoint(
+    supplier_sku_id: str,
+    payload: OfferRevisionCreateRequest,
+    request: Request,
+    scope_id: str | None = None,
+) -> Response:
+    """追加一条人民币采购价与库存修订；期望修订不一致时不写入。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _supplier_links_scope(
+        scope_id if scope_id is not None else payload.scope_id
+    )
+    namespace = f"{OFFER_REVISION_CREATE_NAMESPACE}:{scope_value}:{supplier_sku_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    currency = (payload.currency or "").strip().upper()
+    if currency != supplier_links.CURRENCY_CNY:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        price = supplier_links.normalize_price(payload.price)
+        stock = supplier_links.normalize_stock(payload.stock)
+    except (supplier_links.InvalidPriceError, supplier_links.InvalidStockError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    try:
+        record = supplier_links.create_offer_revision(
+            scope_value,
+            supplier_sku_id,
+            price,
+            currency,
+            stock,
+            payload.expected_revision,
+        )
+    except supplier_links.RevisionConflictError as exc:
+        LOGGER.info("offer revision rejected: expected revision conflict")
+        return _json(
+            {
+                "code": REVISION_CONFLICT_CODE,
+                "message": "货源规格修订已变化，本次供货修订未写入",
+                "supplier_sku_id": supplier_sku_id,
+                "expected_revision": payload.expected_revision,
+                "current_revision": exc.current_revision,
+            },
+            409,
+        )
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("offer revision failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if record is None:
+        return _json(SUPPLIER_SKU_NOT_FOUND_ERROR, 404)
+
+    LOGGER.info(
+        "offer revision appended (scope=%s, supplier_sku=%s, revision=%s)",
+        scope_value,
+        supplier_sku_id,
+        record.revision,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, record.to_payload())
+
+
+@app.get(SUPPLIER_SKUS_PATH + "/{supplier_sku_id}/offer-revisions")
+def list_offer_revisions_endpoint(
+    supplier_sku_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按修订升序返回全部历史修订；没有修订时返回空数组，不伪造价格或库存。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = _supplier_links_limit(limit)
+    if limit_value is None:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _supplier_links_scope(scope_id)
+    try:
+        supplier_sku = supplier_links.get_supplier_sku(scope_value, supplier_sku_id)
+        if supplier_sku is None:
+            return _json(SUPPLIER_SKU_NOT_FOUND_ERROR, 404)
+        items, next_cursor = supplier_links.list_offer_revisions(
+            scope_value, supplier_sku.supplier_sku_id, cursor, limit_value
+        )
+    except supplier_links.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except supplier_links.SupplierLinksStoreError:
+        LOGGER.error("offer revision listing failed: supplier links storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json(
+        {"items": [item.to_payload() for item in items], "next_cursor": next_cursor},
+        200,
+    )
