@@ -80,6 +80,133 @@ const savedTemplate = ref<{ template_id: string; version: number } | null>(null)
 // 尚未提交给预览的人工决定；键与后端一致：工作表名!原始表头。
 const manual = reactive<Record<string, string | null>>({})
 
+interface AiSuggestion {
+  column: number
+  raw_header: string
+  target_field: string | null
+  confidence: number
+  low_confidence: boolean
+  source: string
+  confirmed: boolean
+}
+
+interface AiRejected {
+  raw_header: string
+  code: string
+  message: string
+}
+
+// AI 建议只放在本地状态里：未经人工接受或纠正，不得写入预览结果或模板。
+const aiSuggestions = ref<AiSuggestion[]>([])
+const aiRejected = ref<AiRejected[]>([])
+const suggestMessage = ref('')
+
+function sheetOf(rawHeader: string): string {
+  if (!preview.value) {
+    return ''
+  }
+  for (const sheet of preview.value.sheets) {
+    for (const header of sheet.headers) {
+      if (header.raw_header === rawHeader) {
+        return sheet.name
+      }
+    }
+  }
+  return ''
+}
+
+async function requestSuggestions(): Promise<void> {
+  if (!preview.value) {
+    return
+  }
+  busy.value = true
+  suggestMessage.value = ''
+  try {
+    const response = await fetch('/api/v1/imports/mapping-suggestions', {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': idemKey(),
+        'X-CSRF-Token': props.csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify({
+        preview_id: preview.value.preview_id,
+        sample_id: 'devflow-suggest-sample',
+        template_version: 'table-header-mapping-v1',
+        output_contract_version: 'mapping-suggestion-v1',
+        scope_id: props.scopeId,
+      }),
+    })
+    const payload = (await response.json()) as {
+      suggestions?: AiSuggestion[]
+      rejected?: AiRejected[]
+      code?: string
+      message?: string
+    }
+    if (!response.ok) {
+      aiSuggestions.value = []
+      aiRejected.value = []
+      suggestMessage.value =
+        payload.code === 'REPLAY_MISS' || payload.code === 'OUTPUT_INVALID'
+          ? '没有可用的建议，已退回手动映射，导入不受影响。'
+          : (payload.message ?? '获取建议失败，请手动映射。')
+      return
+    }
+    aiSuggestions.value = payload.suggestions ?? []
+    aiRejected.value = payload.rejected ?? []
+    suggestMessage.value = '建议仅供参考：人工接受或纠正后才会写入模板。'
+  } catch {
+    aiSuggestions.value = []
+    aiRejected.value = []
+    suggestMessage.value = '无法连接本地服务，请手动映射。'
+  } finally {
+    busy.value = false
+  }
+}
+
+function suggestionKey(item: AiSuggestion): string {
+  return `${sheetOf(item.raw_header)}!${item.raw_header}`
+}
+
+// 建议必须逐条处理（接受、纠正或明确不采用）后才能保存模板；
+// 未经人工处理的建议既不写入预览结果，也不写入模板。
+const pendingSuggestions = computed(() =>
+  aiSuggestions.value.filter((item) => manual[suggestionKey(item)] === undefined),
+)
+
+function acceptSuggestion(item: AiSuggestion): void {
+  if (!item.target_field) {
+    return
+  }
+  const key = suggestionKey(item)
+  if (key.startsWith('!')) {
+    return
+  }
+  manual[key] = item.target_field
+}
+
+function dismissSuggestion(item: AiSuggestion): void {
+  const key = suggestionKey(item)
+  if (key.startsWith('!')) {
+    return
+  }
+  manual[key] = ''
+}
+
+function suggestionState(item: AiSuggestion): string {
+  const chosen = manual[suggestionKey(item)]
+  if (chosen === undefined) {
+    return '待人工处理'
+  }
+  if (chosen === '') {
+    return '人工选择：不映射'
+  }
+  return chosen === item.target_field ? '已接受为人工决定' : '已纠正为人工决定'
+}
+
 // 统一用「工作表名!原始表头」定位，与后端的键规则一致；
 // 同一工作表内的重复表头共用一个键，由后端按列做重复映射校验并拒绝。
 function entryKey(sheetName: string, header: HeaderCell): string {
@@ -181,6 +308,9 @@ async function runPreview(): Promise<void> {
     for (const key of Object.keys(manual)) {
       delete manual[key]
     }
+    aiSuggestions.value = []
+    aiRejected.value = []
+    suggestMessage.value = ''
     message.value = '预览完成：映射阶段不会创建任何商品。'
   } catch {
     message.value = '无法连接本地服务，请确认服务已启动后重试。'
@@ -191,6 +321,10 @@ async function runPreview(): Promise<void> {
 
 async function saveTemplate(): Promise<void> {
   if (!preview.value) {
+    return
+  }
+  if (pendingSuggestions.value.length > 0) {
+    message.value = '还有 AI 建议待人工处理：接受、纠正或明确不采用后才能保存模板。'
     return
   }
   const mapping: Record<string, string | null> = {}
@@ -309,11 +443,57 @@ void loadSuppliers()
         </li>
       </ul>
 
-      <ul v-if="preview.mapping_suggestions.length" class="plain-list" data-testid="mapping-suggestions">
-        <li v-for="(item, index) in preview.mapping_suggestions" :key="index">
-          第 {{ item.column }} 列「{{ item.raw_header }}」→ {{ item.target_field }}（规则命中，未确认）
-        </li>
-      </ul>
+      <div data-testid="mapping-rule-block">
+        <p class="meta">规则命中（未确认）</p>
+        <ul v-if="preview.mapping_suggestions.length" class="plain-list" data-testid="mapping-suggestions">
+          <li v-for="(item, index) in preview.mapping_suggestions" :key="index">
+            第 {{ item.column }} 列「{{ item.raw_header }}」→ {{ item.target_field }}（规则命中，未确认）
+          </li>
+        </ul>
+        <p v-else class="meta">本次没有规则命中的列。</p>
+      </div>
+
+      <div class="ai-block" data-testid="mapping-ai">
+        <p class="meta">AI 建议（未确认，需人工接受或纠正）</p>
+        <button
+          type="button"
+          :disabled="busy"
+          data-testid="mapping-ai-request"
+          @click="requestSuggestions"
+        >
+          获取未识别表头的 AI 建议
+        </button>
+        <p v-if="suggestMessage" data-testid="mapping-ai-message">{{ suggestMessage }}</p>
+        <ul v-if="aiSuggestions.length" class="plain-list" data-testid="mapping-ai-suggestions">
+          <li v-for="(item, index) in aiSuggestions" :key="index">
+            第 {{ item.column }} 列「{{ item.raw_header }}」→ {{ item.target_field }}（来源：AI 建议，置信度
+            {{ item.confidence }}，{{ item.low_confidence ? '置信不足，需人工确认' : '置信充足' }}，未确认；
+            {{ suggestionState(item) }}）
+            <button
+              type="button"
+              :data-testid="'mapping-ai-accept-' + item.column"
+              @click="acceptSuggestion(item)"
+            >
+              接受为人工决定
+            </button>
+            <button
+              type="button"
+              :data-testid="'mapping-ai-dismiss-' + item.column"
+              @click="dismissSuggestion(item)"
+            >
+              不采用
+            </button>
+          </li>
+        </ul>
+        <p v-if="pendingSuggestions.length" data-testid="mapping-ai-pending">
+          还有 {{ pendingSuggestions.length }} 条 AI 建议待人工处理：接受、纠正或明确不采用后才能保存模板。
+        </p>
+        <ul v-if="aiRejected.length" class="plain-list" data-testid="mapping-ai-rejected">
+          <li v-for="(item, index) in aiRejected" :key="index">
+            「{{ item.raw_header }}」已拒绝：[{{ item.code }}] {{ item.message }}
+          </li>
+        </ul>
+      </div>
 
       <div v-for="sheet in preview.sheets" :key="sheet.name" class="sheet-block">
         <h3>工作表：{{ sheet.name }}（表头行 {{ sheet.header_row }}）</h3>
@@ -377,7 +557,12 @@ void loadSuppliers()
         </table>
       </div>
 
-      <button type="button" data-testid="mapping-save" :disabled="busy" @click="saveTemplate">
+      <button
+        type="button"
+        data-testid="mapping-save"
+        :disabled="busy || pendingSuggestions.length > 0"
+        @click="saveTemplate"
+      >
         保存为供应商模板
       </button>
       <p v-if="savedTemplate" class="message" data-testid="mapping-saved">

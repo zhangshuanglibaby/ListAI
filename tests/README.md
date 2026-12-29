@@ -388,3 +388,51 @@ uv run pytest tests/test_image_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`product_images` 表由
 `apps/api/migrations/versions/0011_product_images.py` 创建。
+
+## 19. 表头映射建议契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_mapping_suggestions_contract.py -v
+```
+
+逐条断言：
+
+- `POST /api/v1/imports/mapping-suggestions` 返回 200，响应体含非空 `suggestion_id`、`preview_id`、
+  `mode`（恒为 `replay`）、非空 `model`、`status`（`succeeded`）、`suggestions`、`rejected` 与
+  `input_summary`；缺少 `Idempotency-Key` 返回 400；
+- 夹具命中：货品色号→`option_color`（confidence 0.82）、库存数→`stock_quantity`（confidence 0.45），
+  建议条数与夹具一致；每条建议都含 `column`、`raw_header`、`target_field`、`confidence`、
+  `low_confidence`、`source` 与 `confirmed`；
+- 只对未识别列给建议：建议的 `raw_header` 必须来自本次预览中 decision 为 `unrecognized` 的列，
+  `column` 必须等于该列列号；`source` 恒为 `ai`，`confirmed` 恒为 false；
+  本次预览里已由人工决定的列不得出现在建议中，已确认模板与规则命中的列同样不得出现
+  （全部列都已定时 `suggestions` 为空数组，三类拒绝仍然齐全）；
+- 置信不足提示：`confidence` 低于 0.6 时 `low_confidence` 为 true，等于或高于 0.6 时为 false；
+- 三类拒绝齐全且不得进入建议：拿货价→`retail_price_usd` 为 `INVALID_PRICE_MAPPING`，
+  虚构列名为 `SUGGESTION_UNKNOWN_COLUMN`，库存数→`custom_field` 为 `SUGGESTION_UNKNOWN_FIELD`；
+  建议里的 `target_field` 必须落在标准字段白名单内；
+- 只传必要列名与获准样例：`input_summary.columns` 全部来自本次预览的原始表头，
+  `input_summary.sample_columns` 是 `columns` 的子集；响应文本不含任何单元格原始值，
+  任何层级都不出现 password、secret、token、cookie、api_key、access_key、credential、
+  authorization、raw_file、file_bytes、file_path、disk_path 这些键名；
+- 回放缺失返回 409（`code=REPLAY_MISS`），`options` 同时含 `reselect_sample` 与 `stop`，
+  不返回任何建议；输出无效（`sample_id=devflow-suggest-invalid`）返回 502
+  （`code=OUTPUT_INVALID`），不返回任何建议也不返回残缺结果；
+- 回放缺失或输出无效之后，`POST /api/v1/imports/preview` 传入显式 mapping 仍返回 200，
+  该列 decision 为 `manual` 且 confirmed 为 true；
+- 未经确认的建议不覆盖人工结果或模板：调用建议接口前后 `GET /api/v1/products` 的条数与标识完全不变，
+  该供应商的模板列表不变；不带 mapping 重新预览时，每一列的 decision、target_field 与 confirmed
+  都与首次预览完全一致；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果（`suggestion_id` 相同），相同键但请求体不同返回
+  409（`code=IDEMPOTENCY_CONFLICT`）；未登录返回 401，缺少 CSRF 返回 403，
+  `preview_id` 不存在或不属于当前范围返回 404（`code=PREVIEW_NOT_FOUND`）；
+- 只有人工确认的映射得到复用：保存模板后再次预览，货品色号 decision 为 `template` 且 confirmed 为
+  true，未经人工确认的建议（库存数→`stock_quantity`）不得被复用。
+
+前端面板（`apps/web/src/ImportMappingPanel.vue`）在同一接口上展示 AI 建议、置信不足提示与来源，
+把已确认模板、规则、AI 建议与人工选择分开呈现；每条建议都必须由人工接受、纠正或明确不采用，
+全部处理完才允许保存模板；回放缺失或输出无效时退回手动映射，不阻断导入。
+前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；建议阶段不创建或修改任何商品与映射模板。

@@ -68,6 +68,7 @@ from . import (
     image_quality,
     imports,
     mapping,
+    mapping_suggestions,
     model_modes,
     product_images,
     products,
@@ -2527,6 +2528,52 @@ PREVIEW_NOT_FOUND_ERROR = {
 }
 VALID_IMPORT_MODES: tuple[str, ...] = ("incremental", "full")
 
+# --- 表头映射建议（任务 15） -------------------------------------------
+
+MAPPING_SUGGESTIONS_PATH = IMPORTS_PATH + "/mapping-suggestions"
+SUGGESTION_NAMESPACE = "imports:mapping-suggestions"
+
+
+class MappingSuggestionRequest(BaseModel):
+    """建议请求体；四个必填字段都必须是非空字符串。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    preview_id: str
+    sample_id: str
+    template_version: str
+    output_contract_version: str
+    scope_id: str | None = None
+
+
+def _preview_decisions(
+    scope_value: str, preview: Any
+) -> tuple[list[dict[str, Any]], dict[tuple[int, int], dict[str, Any]]] | Response:
+    """取本次预览逐列的判定：优先用预览随列保存的判定，缺失时才按规则重算。
+
+    预览记录随列保存了判定（人工决定优先于模板，模板优先于规则），
+    因此人工决定或已确认模板的列不会被当成未识别列；只有判定为
+    unrecognized 的列才允许得到建议。未确认的建议不写入任何存储。
+    """
+    columns = [dict(column) for column in preview.columns]
+    stored = mapping.stored_decisions(columns)
+    if stored is not None:
+        return columns, stored
+
+    try:
+        reusable = imports.reusable_template(
+            scope_value, preview.supplier_id, preview.header_fingerprint
+        )
+    except imports.ImportStoreError:
+        LOGGER.error("template lookup failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    template_targets = (
+        mapping.template_targets_for_columns(list(reusable.resolved), columns)
+        if reusable is not None
+        else None
+    )
+    return columns, mapping.build_decisions(columns, {}, template_targets)
+
 
 class ImportPreviewRequest(BaseModel):
     """预览请求体；mapping 省略或为空表示本次不做人工决定。"""
@@ -2692,6 +2739,22 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
     except mapping.MappingError as exc:
         return _mapping_error_response(exc)
 
+    # 预览记录随列一起保存本次判定：后续按同一次预览给出建议时，
+    # 人工决定与已确认模板的列不会被当成未识别列重新给建议。
+    stored_columns = [
+        {
+            **column,
+            "decision": decisions[(column["sheet_index"], column["column"])]["decision"],
+            "target_field": decisions[
+                (column["sheet_index"], column["column"])
+            ]["target_field"],
+            "confirmed": bool(
+                decisions[(column["sheet_index"], column["column"])]["confirmed"]
+            ),
+        }
+        for column in columns
+    ]
+
     try:
         preview = imports.create_preview(
             scope_value,
@@ -2699,7 +2762,7 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
             asset_id,
             mode,
             header_fingerprint,
-            columns,
+            stored_columns,
         )
     except imports.ImportStoreError:
         LOGGER.error("preview write failed: import storage unavailable")
@@ -2901,6 +2964,77 @@ def list_mapping_templates_endpoint(
         },
         200,
     )
+
+
+@app.post(MAPPING_SUGGESTIONS_PATH)
+def create_mapping_suggestions_endpoint(
+    payload: MappingSuggestionRequest, request: Request
+) -> Response:
+    """为本次预览中未识别的表头给出语义建议；只走内置回放，不联网。
+
+    建议阶段不创建或修改任何正式商品，也不创建或修改任何映射模板；
+    未确认的建议不写入任何存储，因此不会覆盖人工结果或已确认模板。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    preview_id = (payload.preview_id or "").strip()
+    sample_id = (payload.sample_id or "").strip()
+    template_version = (payload.template_version or "").strip()
+    output_contract_version = (payload.output_contract_version or "").strip()
+    if not preview_id or not sample_id or not template_version or not output_contract_version:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{SUGGESTION_NAMESPACE}:{scope_value}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        preview = imports.get_preview(scope_value, preview_id)
+    except imports.ImportStoreError:
+        LOGGER.error("preview lookup failed: import storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if preview is None:
+        return _json(PREVIEW_NOT_FOUND_ERROR, 404)
+
+    resolved = _preview_decisions(scope_value, preview)
+    if isinstance(resolved, Response):
+        return resolved
+    columns, decisions = resolved
+
+    outcome = mapping_suggestions.run_replay(
+        capability=mapping_suggestions.CAPABILITY,
+        sample_id=sample_id,
+        template_version=template_version,
+        output_contract_version=output_contract_version,
+        columns=columns,
+        decisions=decisions,
+    )
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+
+    body = dict(outcome.body)
+    body["preview_id"] = preview_id
+    LOGGER.info(
+        "mapping suggestions finished (scope=%s, preview=%s, suggestions=%s, rejected=%s)",
+        scope_value,
+        preview_id,
+        len(body["suggestions"]),
+        len(body["rejected"]),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, body)
 
 
 # --- 商品图片关联与质量检查（任务 10） ---------------------------------
