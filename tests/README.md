@@ -658,3 +658,44 @@ uv run pytest tests/test_keyword_retrieval_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 读取与索引验证；检索只读取任务 34 已有的三张知识表，
 不新增任何表，也不改写任何程序校验逻辑。
+
+## 27. 双语向量检索与 RRF 融合契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_hybrid_retrieval_contract.py -v
+```
+
+用内存替身替换会话、工作台幂等记录与知识存储；查询扩展与关键词打分直接复用 `app/retrieval.py`，
+向量校验、RRF 融合与最终证据选择直接复用 `app/vector_retrieval.py` 的真实实现，逐条断言任务 36 的验收要求：
+
+- 1024 维向量校验：维度不符（`EMBEDDING_DIMENSION_MISMATCH`）、非有限值（`EMBEDDING_NON_FINITE_VALUE`）、
+  零向量（`EMBEDDING_ZERO_VECTOR`）与非法距离（`EMBEDDING_DISTANCE_INVALID`）都被拒绝；
+- `GET /api/v1/retrieval/hybrid` 只读，要求同源 admin 会话；问题为空或超过 200 字符返回 422；
+  未知的旧快照返回 404（`code=SNAPSHOT_NOT_FOUND`）；
+- 两路都先过滤数据范围、授权范围、有效版本、平台、市场与类目；未标注的适用通用规范保留；
+  不可见版本（未激活的新版本）在两路与融合结果中都不出现，历史复盘必须显式给出 `snapshot_version_id`；
+- 两路各取至多十条（`candidate_limit=10`）；按片段身份（`chunk_id`）去重；RRF 从排名 1 起累加
+  `1 / (60 + rank)`，响应 `fusion` 给出 `smoothing_k`、`rank_origin`、`identity`、`fused_limit` 与
+  `tie_break` 并列顺序；
+- 自动验证：用两组已知排名的夹具手算比对融合得分与顺序（夹具一：关键词 `[A,B,C,D]`、向量 `[C,A,E]`；
+  夹具二：关键词 `[X,Y]`、向量 `[Y,X]`），并覆盖重复片段、不可见版本、错误维度、无向量与重启后稳定排序；
+- 保留融合前八条（`fused_limit=8`），最终选三至五条；可用证据不足三条时全部保留并标记
+  `insufficient_evidence`；按需补父章节并标记 `parent_section_supplemented`；重排默认关闭
+  （`final.rerank.enabled=false`）；
+- 离线只使用预置匹配向量（`vector_source=preset`），不联网、不调用任何模型；没有查询向量时
+  `mode=keyword_only`、`hybrid_succeeded=false` 且 `degradation.code=NO_QUERY_VECTOR`；
+  `vector_source=live` 返回 403（`code=VECTOR_LIVE_NOT_AUTHORIZED`），不发起任何调用；
+- `POST /api/v1/documents/{document_id}/embedding-indexes` 用离线预置匹配向量重建索引（初始 `building`），
+  `.../{index_id}/verify` 验证维度、有限值、距离、片段覆盖与内容摘要，
+  `.../{index_id}/activate` 只有已验证且与当前内容一致的索引才能切换；
+  未验证切换返回 409（`code=EMBEDDING_INDEX_NOT_VERIFIED`），错误维度验证失败后索引标记为 `failed` 且不得切换；
+- `vector_source=stored` 在没有可用索引时降级为 `NO_ACTIVE_EMBEDDING_INDEX`，预处理或模型变化时降级为
+  `EMBEDDING_INDEX_STALE`，都必须重建并验证后再切换。
+
+前端面板（`apps/web/src/KnowledgeRetrievalPanel.vue`）在同一接口上比较关键词、向量与混合召回，
+展示各路排名、融合得分、并列顺序、降级原因与最终证据；前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 的 pgvector 精确检索、迁移与索引切换事务；
+`knowledge_embedding_indexes` 与 `knowledge_chunk_embeddings` 两张表由
+`apps/api/migrations/versions/0017_knowledge_embeddings.py` 创建。
