@@ -436,3 +436,27 @@ uv run pytest tests/test_mapping_suggestions_contract.py -v
 前端类型检查按第 5 节执行。
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；建议阶段不创建或修改任何商品与映射模板。
+
+## 20. 货源关联与供货修订契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_supplier_links_contract.py -v
+```
+
+用内存替身替换会话、工作台幂等、供应商、商品与货源存储（规范化与定点金额处理直接复用 `app/supplier_links.py` 的真实实现），逐条断言任务 08 的接口契约：
+
+- `POST /api/v1/suppliers/{supplier_id}/supplier-products` 返回 201，包含非空 `supplier_product_id`、`supplier_id`、`product_id`、`supplier_product_no`、`scope_id`、从 1 开始的 `revision` 与 `created_at`；缺少 `Idempotency-Key` 返回 400，缺少 CSRF 或来源不合法返回 403，供应商或商品不存在/不属于当前范围分别返回 404（`SUPPLIER_NOT_FOUND` / `PRODUCT_NOT_FOUND`）；
+- 同一供应商重复货号返回 409（`DUPLICATE_SUPPLIER_PRODUCT_NO`）且不写入；两个供应商可以各自关联同一货号，互不合并、互不冲突；首版一款货源只关联一个内部商品，列表可按供应商与内部商品过滤；
+- `POST /api/v1/supplier-products/{supplier_product_id}/skus` 返回 201，包含非空 `supplier_sku_id`、`supplier_product_id`、原样返回的 `external_code`（缺失为 `null`）、`source_options`、`manual_verification_required`（外码为 `null` 时为 true）、`scope_id`、从 1 开始的 `revision` 与 `created_at`；货源商品不存在返回 404（`SUPPLIER_PRODUCT_NOT_FOUND`）；
+- 同款下重复非空外码返回 409（`DUPLICATE_SUPPLIER_SKU_CODE`）；规范化后相同的来源选项组合返回 422（`SKU_IDENTITY_CONFLICT`）且不覆盖、修改或删除已有记录，也不猜测规格；
+- `GET /api/v1/supplier-skus/{supplier_sku_id}` 返回与创建响应一致的货源规格对象，跨范围返回 404（`SUPPLIER_SKU_NOT_FOUND`）；
+- `POST /api/v1/supplier-skus/{supplier_sku_id}/offer-revisions` 返回 201，包含非空 `offer_revision_id`、`supplier_sku_id`、递增后的 `revision`、十进制字符串 `price`（不得为浮点数）、`currency="CNY"`、`stock`（整数或 `null`）与 `created_at`；每次成功写入使规格修订加 1，历史只追加不被修改；`expected_revision` 不一致返回 409（`REVISION_CONFLICT` 且含 `current_revision`）且不写入；
+- 库存三种含义分开：无任何修订表示未提供，修订中 `stock=null` 表示未知，`stock=0` 表示为零；`GET /api/v1/supplier-skus/{supplier_sku_id}/offer-revisions` 按修订升序返回全部历史，没有修订时 `items` 为空数组，不伪造零价格或零库存；
+- 用两个供应商的同一货号及 38→42 元、100→80 件变化核对隔离与历史；追加修订前后内部商品与 SKU 的数量和标识完全不变，不自动调整美元售价也不触发文案再生成；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果，相同键但请求体不同返回 409（`IDEMPOTENCY_CONFLICT`）；`limit` 默认 20、最大 100，超过或非法返回 422；读取与写入都限定在请求范围，跨范围一律 404；
+- 采购价与库存不进入任何导出文件；本接口不提供任何导出能力。
+
+前端面板（`apps/web/src/SupplierLinksPanel.vue`）在同一接口上展示供应商、货号、关联内部商品、人民币采购价与库存历史，未知显示为「未知」、零显示为「零」、未提供显示为「未提供」，外码缺失的规格标注「需人工核实」；前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`supplier_products`、`supplier_skus` 与 `offer_revisions` 三张表由 `apps/api/migrations/versions/0012_supplier_links.py` 创建。
