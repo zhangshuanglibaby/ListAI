@@ -457,6 +457,25 @@ def get_sku(scope_id: str, sku_id: str) -> SkuRecord | None:
     return _row_to_record(row)
 
 
+def get_sku_any_scope(sku_id: str) -> SkuRecord | None:
+    """按身份读取 SKU（不限定范围）。
+
+    只用于判断关联目标是否错配（该规格属于另一个商品）；读取结果不会作为
+    可访问数据返回，跨范围读取仍然一律 404。
+    """
+    candidate = (sku_id or "").strip()
+    if not candidate:
+        return None
+    with _connection(write=False) as connection:
+        row = connection.execute(
+            text(f"SELECT {SELECT_COLUMNS} FROM skus WHERE sku_id = :sku_id"),
+            {"sku_id": candidate},
+        ).first()
+    if row is None:
+        return None
+    return _row_to_record(row)
+
+
 def list_skus(
     scope_id: str,
     product_id: str,

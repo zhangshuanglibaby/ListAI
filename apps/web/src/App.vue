@@ -2,6 +2,7 @@
 import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
+import ProductImagePanel from './ProductImagePanel.vue'
 import {
   archiveProduct,
   createDemo,
@@ -1784,6 +1785,13 @@ onMounted(() => {
                   </li>
                 </ul>
               </div>
+
+              <ProductImagePanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+                :skus="skuItems"
+              />
 
               <div class="product-task" data-testid="product-task">
                 <h4>档案检查</h4>

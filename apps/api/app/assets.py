@@ -789,6 +789,21 @@ class DatabaseAssetBackend:
             return None
         return _row_to_record(row)
 
+    def set_referenced(self, scope_id: str, asset_id: str, referenced: bool) -> None:
+        """登记资料是否仍被引用；被引用的资料不参与暂存清理与过期清理。"""
+        with _connection(write=True) as connection:
+            connection.execute(
+                text(
+                    "UPDATE assets SET referenced = :referenced "
+                    "WHERE asset_id = :asset_id AND scope_id = :scope_id"
+                ),
+                {
+                    "referenced": bool(referenced),
+                    "asset_id": asset_id,
+                    "scope_id": scope_id,
+                },
+            )
+
     def list_cleanup_candidates(self, scope_id: str) -> list[AssetRecord]:
         """该范围内可清理的暂存文件：未引用、已暂存且不是共享的 test_set。"""
         with _connection(write=False) as connection:
@@ -942,6 +957,14 @@ def get_asset(scope_id: str, asset_id: Any) -> AssetRecord | None:
     if not is_valid_asset_id(asset_id):
         return None
     return _backend().get(scope_id, asset_id.strip())
+
+
+def mark_referenced(scope_id: str, asset_id: str, referenced: bool) -> None:
+    """登记资料是否仍被引用；后端不支持时静默跳过，不影响当前请求。"""
+    setter = getattr(_backend(), "set_referenced", None)
+    if setter is None:
+        return
+    setter(scope_id, asset_id, bool(referenced))
 
 
 def read_asset_content(record: AssetRecord) -> bytes | None:
