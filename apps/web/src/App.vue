@@ -9,6 +9,7 @@ import ListingPanel from './ListingPanel.vue'
 import SupplierLinksPanel from './SupplierLinksPanel.vue'
 import VisionCandidatePanel from './VisionCandidatePanel.vue'
 import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel.vue'
+import KnowledgeRetrievalPanel from './KnowledgeRetrievalPanel.vue'
 import {
   archiveProduct,
   createDemo,
@@ -1986,6 +1987,8 @@ onMounted(() => {
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
             />
+
+            <KnowledgeRetrievalPanel :scope-id="currentScopeId" />
 
             <h3>待办</h3>
             <p data-testid="todo-total">待办数：{{ todoTotal }}</p>
