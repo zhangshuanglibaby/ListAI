@@ -74,6 +74,11 @@
 - GET    /api/v1/assistant/turns/{turn_id}：按范围读取已保存的轮次快照；
 - GET    /api/v1/assistant/turns/{turn_id}/events：按范围补发已存 SSE 事件，不重复调用模型。
 
+任务 17 的视觉候选接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/products/{product_id}/vision-candidates：按图片与回放样本给出规格参数候选
+  （必须带 Idempotency-Key；只走内置回放，不联网、不上传图片；候选不确认任何事实，
+  也不新增任何规格）。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -107,6 +112,7 @@ from . import (
     supplier_links,
     suppliers,
     tasks,
+    vision_candidates,
     workspace,
 )
 from .db import check_database
@@ -4484,3 +4490,100 @@ def read_assistant_turn_events_endpoint(
             "X-Accel-Buffering": "no",
         },
     )
+
+
+# --- 详情图片与规格参数表的视觉候选（任务 17） -------------------------
+
+VISION_CANDIDATES_PATH = PRODUCTS_PATH + "/{product_id}/vision-candidates"
+VISION_CANDIDATE_NAMESPACE = "vision-candidates:create"
+
+
+class VisionCandidateRequest(BaseModel):
+    """视觉候选请求体；四个必填字段都必须是非空字符串。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    image_id: str
+    sample_id: str
+    template_version: str
+    output_contract_version: str
+    scope_id: str | None = None
+
+
+@app.post(VISION_CANDIDATES_PATH)
+def create_vision_candidates_endpoint(
+    product_id: str, payload: VisionCandidateRequest, request: Request
+) -> Response:
+    """按图片与回放样本给出规格参数候选；只走内置回放，不联网、不上传图片。
+
+    候选不确认任何事实：confirmed 恒为 false，来源恒为 ai；本接口不创建或修改
+    任何商品、SKU、图片或任务，也不因为图片新增任何规格。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    image_id = (payload.image_id or "").strip()
+    sample_id = (payload.sample_id or "").strip()
+    template_version = (payload.template_version or "").strip()
+    output_contract_version = (payload.output_contract_version or "").strip()
+    if not (image_id and sample_id and template_version and output_contract_version):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{VISION_CANDIDATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("vision candidates rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    try:
+        image = product_images.get_image(scope_value, image_id)
+    except product_images.ImageStoreError:
+        LOGGER.error("vision candidates rejected: image storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    # 图片不存在或不属于该商品：一律 404，不回显任何图片内容。
+    if image is None or image.product_id != product_id:
+        return _json(IMAGE_NOT_FOUND_ERROR, 404)
+
+    try:
+        active_records = _active_sku_records(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("vision candidates rejected: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    outcome = vision_candidates.run_replay(
+        sample_id=sample_id,
+        template_version=template_version,
+        output_contract_version=output_contract_version,
+        product_id=product_id,
+        image_id=image_id,
+        active_skus=active_records,
+    )
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+
+    LOGGER.info(
+        "vision candidates finished (scope=%s, product=%s, candidates=%s, rejected=%s)",
+        scope_value,
+        product_id,
+        len(outcome.body["candidates"]),
+        len(outcome.body["rejected"]),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)

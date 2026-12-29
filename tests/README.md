@@ -538,3 +538,42 @@ uv run pytest tests/test_listing_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`listings` 表由
 `apps/api/migrations/versions/0015_listings.py` 创建。
+
+## 24. 详情图片与规格参数表视觉候选契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_vision_candidates_contract.py -v
+```
+
+用内存替身替换会话、工作台、商品、SKU、图片关联与任务存储（资料模块与视觉候选模块仍走真实代码，
+候选全部来自内置回放，全程不联网、不上传图片、不发起任何真实或付费调用），逐条断言任务 17 的接口契约：
+
+- `POST /api/v1/products/{product_id}/vision-candidates` 返回 200，响应体含非空 `candidate_id`、`product_id`、
+  `image_id`、`mode`（恒为 `replay`）、非空 `model`、`role`（恒为 `vision`）、`status`（`succeeded`）、
+  `candidates`、`rejected`、`input_summary` 与布尔 `needs_more_material`；`input_summary` 含 `image_id`、
+  `local_snapshot=true` 且 `public_url` 为 null，响应文本不含 `http://` 或 `https://`；
+- 清晰表回放（`devflow-vision-clear`）：Size=Small 的在册 SKU 得到 `capacity=20 L` 与 `weight=520 g`，
+  Size=Large 的在册 SKU 得到 `capacity=30 L` 与 `weight=680 g`，`value` 一律为字符串，
+  `sku_id` 等于对应在册 SKU 的标识，且带可信区域对象；
+- 模糊表回放（`devflow-vision-blurry`）：`capacity` 与 `weight` 的 `value` 与 `unit` 均为 null，
+  `needs_more_material` 为 true，提示补件；
+- 无坐标回放（`devflow-vision-nocoord`）：所有候选 `evidence.region` 为 null、`evidence.text` 非空，
+  `image_id` 保留，不伪造框选；
+- 图片不新增规格：候选的 `sku_id` 只能是该商品在册 SKU 或 null，不出现蓝色小号；
+  调用前后 SKU 列表、`GET /api/v1/products` 条数与 `GET /api/v1/tasks` 条数完全不变；
+- 无事实自动确认：`confirmed` 恒为 false、`source` 恒为 `ai`；`confidence` 低于 0.6 时 `low_confidence` 为 true；
+- 回放缺失返回 409（`code=REPLAY_MISS`，`options` 含 `reselect_sample` 与 `stop`），输出无效
+  （`devflow-vision-invalid`）返回 502（`code=OUTPUT_INVALID`），两者都不返回任何 `candidates`；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果（同一 `candidate_id`），相同键但请求体不同返回 409
+  （`code=IDEMPOTENCY_CONFLICT`）；未登录返回 401，缺少 CSRF 或来源不合法返回 403，
+  图片不存在或不属于该商品返回 404（`code=IMAGE_NOT_FOUND`）；缺少 `Idempotency-Key` 返回 400；
+- 响应体任何层级都不出现 password、secret、token、cookie、api_key、access_key、credential、authorization、
+  raw_file、file_bytes、file_path、disk_path 这些键名。
+
+前端面板（`apps/web/src/VisionCandidatePanel.vue`）在同一接口上按实际 SKU 与证据区域回看候选：
+没有可信坐标时只展示原图与摘录，不伪造框选；无法辨认时提示补件；候选未经人工确认不写入任何事实。
+前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；视觉候选不写入任何业务表，
+只使用既有的幂等记录表保存首次响应摘要。
