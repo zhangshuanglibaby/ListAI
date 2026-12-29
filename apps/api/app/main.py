@@ -40,6 +40,12 @@
 - PUT    /api/v1/products/{product_id}/attribute-drafts：按模板校验并保存属性草稿（必须带 Idempotency-Key）；
 - GET    /api/v1/products/{product_id}/attribute-drafts：按范围读取原样保存的草稿。
 
+任务 26 的模拟美国站刊登接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/products/{product_id}/listings：从商品创建一份刊登草稿（必须带 Idempotency-Key；
+  同一商品在固定模拟美国市场只创建一份，重复返回 409）；
+- GET    /api/v1/products/{product_id}/listings：列出该商品的刊登，区分商品档案状态与刊登状态；
+- GET    /api/v1/listings/{listing_id}：按身份读取刊登与创建时的变体快照，并给出核对提示。
+
 任务 09 的本地资料接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
 - POST   /api/v1/assets：multipart/form-data 暂存本地资料（必须带 Idempotency-Key）；
 - GET    /api/v1/assets/{asset_id}：按身份与范围读取资料元数据；
@@ -91,6 +97,7 @@ from . import (
     extractions,
     image_quality,
     imports,
+    listings,
     mapping,
     mapping_suggestions,
     model_modes,
@@ -195,6 +202,20 @@ INVALID_OPTION_CODE = "INVALID_OPTION"
 INVALID_BASIS_ERROR = {
     "code": "INVALID_REGISTRATION_BASIS",
     "message": "登记依据不能为空",
+}
+
+# --- 模拟美国站刊登草稿与销售变体（任务 26） ---------------------------
+
+LISTINGS_PATH = "/api/v1/listings"
+LISTING_CREATE_NAMESPACE = "listings:create"
+LISTING_ALREADY_EXISTS_CODE = "LISTING_ALREADY_EXISTS"
+LISTING_NOT_FOUND_ERROR = {
+    "code": "LISTING_NOT_FOUND",
+    "message": "指定的刊登不存在",
+}
+LISTING_ALREADY_EXISTS_ERROR = {
+    "code": LISTING_ALREADY_EXISTS_CODE,
+    "message": "该商品在模拟美国市场已存在刊登草稿，本次未写入任何记录",
 }
 
 EXTRACTIONS_PATH = "/api/v1/extractions"
@@ -1953,6 +1974,222 @@ def archive_sku_endpoint(
     return _finish_idempotent(
         namespace, idem_key, fingerprint, 200, record.to_payload()
     )
+
+
+# --- 模拟美国站刊登草稿与销售变体（任务 26） ---------------------------
+
+
+class ListingCreateRequest(BaseModel):
+    """创建刊登草稿的请求体；空对象或省略均可，多余字段忽略。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+
+
+def _listing_scope(scope_id: str | None, product: Any) -> str:
+    """刊登请求的范围：显式指定时按请求范围，否则落在商品所属范围。"""
+    candidate = (scope_id or "").strip()
+    if candidate:
+        return candidate
+    return str(getattr(product, "scope_id", "") or NORMAL_SCOPE_ID)
+
+
+def _active_sku_records(scope_value: str, product_id: str) -> list[Any]:
+    """读取该商品当前全部在册（ACTIVE）SKU；翻页取全，不截断。"""
+    records: list[Any] = []
+    cursor: str | None = None
+    while True:
+        page, next_cursor = skus.list_skus(
+            scope_value, product_id, skus.ACTIVE_STATUS, cursor, skus.MAX_LIMIT
+        )
+        records.extend(page)
+        if not next_cursor:
+            return records
+        cursor = next_cursor
+
+
+def _current_variants(scope_value: str, product_id: str) -> list[dict[str, Any]]:
+    """当前在册 SKU 对应的变体集合；只用于比较，不写入任何快照。"""
+    return listings.variants_from_skus(_active_sku_records(scope_value, product_id))
+
+
+@app.post(PRODUCTS_PATH + "/{product_id}/listings")
+def create_listing_endpoint(
+    product_id: str,
+    request: Request,
+    payload: ListingCreateRequest | None = None,
+    scope_id: str | None = None,
+) -> Response:
+    """从商品创建一份模拟美国站刊登草稿，并按当前在册 SKU 生成变体快照。
+
+    同一商品在固定模拟美国市场只创建一份刊登；草稿初始允许缺售价，
+    不编造任何价格，也不按选项笛卡尔积补建不存在的组合。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    product, product_error = _load_product_any_scope(product_id)
+    if product_error is not None:
+        return product_error
+
+    explicit_scope = (scope_id if scope_id is not None else (payload.scope_id if payload else None)) or ""
+    scope_value = _listing_scope(explicit_scope, product)
+    namespace = f"{LISTING_CREATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(
+        namespace, {"product_id": product_id, "scope_id": scope_value}
+    )
+
+    # 同一商品在固定模拟美国市场只创建一份刊登：已有刊登时一律拒绝，
+    # 无论本次请求是否与首次请求同键，都不再写入任何记录。
+    try:
+        existing = listings.find_listing_by_product(scope_value, product_id)
+    except listings.ListingStoreError:
+        LOGGER.error("listing creation failed: listing storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if existing is not None:
+        LOGGER.info("listing creation rejected: listing already exists")
+        return _json(
+            {**LISTING_ALREADY_EXISTS_ERROR, "product_id": product_id}, 409
+        )
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        active_records = _active_sku_records(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("listing creation failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    # 变体按在册 SKU 一一映射：不多不少、不改值，也不补建任何不存在的组合。
+    variants = listings.variants_from_skus(active_records)
+    handle = listings.generate_handle(
+        product_id, getattr(product, "internal_code", None)
+    )
+
+    try:
+        record = listings.create_listing(scope_value, product_id, handle, variants)
+    except listings.ListingAlreadyExistsError:
+        LOGGER.info("listing creation rejected: listing already exists")
+        return _json(
+            {**LISTING_ALREADY_EXISTS_ERROR, "product_id": product_id}, 409
+        )
+    except listings.ListingStoreError:
+        LOGGER.error("listing creation failed: listing storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info("listing created (scope=%s, product=%s)", scope_value, product_id)
+    return _task_finish(
+        namespace, idem_key, fingerprint, 201, record.to_payload()
+    )
+
+
+@app.get(PRODUCTS_PATH + "/{product_id}/listings")
+def list_listings_endpoint(
+    product_id: str,
+    request: Request,
+    scope_id: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """列出该商品的刊登；每项区分商品档案状态与刊登状态，并给出变体核对提示。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = listings.DEFAULT_LIMIT
+    if limit is not None and limit.strip():
+        try:
+            limit_value = int(limit.strip())
+        except ValueError:
+            return _json(INVALID_QUERY_ERROR, 422)
+        if limit_value < 1 or limit_value > listings.MAX_LIMIT:
+            return _json(INVALID_QUERY_ERROR, 422)
+
+    product, product_error = _load_product_any_scope(product_id)
+    if product_error is not None:
+        return product_error
+
+    scope_value = _listing_scope(scope_id, product)
+
+    try:
+        records, next_cursor = listings.list_listings(
+            scope_value, product_id, cursor, limit_value
+        )
+    except listings.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except listings.ListingStoreError:
+        LOGGER.error("listing listing failed: listing storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    try:
+        current = _current_variants(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("listing listing failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    items: list[dict[str, Any]] = []
+    for record in records:
+        body = record.to_payload()
+        # product_status 取自商品档案，status 取自刊登本身，两者互不替代。
+        body["product_status"] = str(
+            getattr(product, "archive_status", "") or products.DRAFT_STATUS
+        )
+        body["variants_outdated"] = not listings.snapshot_matches(
+            [dict(variant) for variant in record.variants], current
+        )
+        items.append(body)
+
+    return _json({"items": items, "next_cursor": next_cursor}, 200)
+
+
+@app.get(LISTINGS_PATH + "/{listing_id}")
+def read_listing_endpoint(
+    listing_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取刊登；变体是创建时的快照，当前规格变化只提示核对。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    explicit_scope = (scope_id or "").strip()
+    try:
+        if explicit_scope:
+            record = listings.get_listing(explicit_scope, listing_id)
+        else:
+            own_scope = listings.get_listing_scope(listing_id)
+            record = (
+                listings.get_listing(own_scope, listing_id) if own_scope else None
+            )
+    except listings.ListingStoreError:
+        LOGGER.error("listing lookup failed: listing storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if record is None:
+        return _json(LISTING_NOT_FOUND_ERROR, 404)
+
+    try:
+        current = _current_variants(record.scope_id, record.product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("listing lookup failed: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    body = record.to_payload()
+    # 提示只提示核对：不改写快照，也不自动补建或删除任何变体。
+    body["variant_check_required"] = not listings.snapshot_matches(
+        [dict(variant) for variant in record.variants], current
+    )
+    return _json(body, 200)
 
 
 # --- 本地资料暂存与受控预览（任务 09） ---------------------------------

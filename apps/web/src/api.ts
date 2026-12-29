@@ -582,6 +582,85 @@ export async function fetchSkus(params: {
   )
 }
 
+// 模拟美国站刊登草稿（任务 26）：刊登状态与商品档案状态分列，快照不随当前规格变化。
+export interface ListingVariantOption {
+  name: string
+  value: string
+}
+
+export interface ListingVariant {
+  sku_id: string
+  options: ListingVariantOption[]
+}
+
+export interface Listing {
+  listing_id: string
+  product_id: string
+  scope_id?: string
+  handle: string
+  market: string
+  channel: string
+  status: string
+  price: string | null
+  revision: number
+  variants: ListingVariant[]
+  created_at?: string
+  updated_at?: string
+}
+
+export interface ListingListItem extends Listing {
+  product_status: string
+  variants_outdated: boolean
+}
+
+export interface ListingListPayload {
+  items: ListingListItem[]
+  next_cursor: string | null
+}
+
+export interface ListingDetail extends Listing {
+  variant_check_required: boolean
+}
+
+export async function createListing(params: {
+  productId: string
+  csrfToken: string
+  scopeId?: string | null
+}): Promise<ApiResult<Listing>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return postJson<Listing>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/listings${query}`,
+    {},
+    params.csrfToken,
+  )
+}
+
+export async function fetchListings(params: {
+  productId: string
+  scopeId?: string | null
+  cursor?: string | null
+  limit?: number
+}): Promise<ApiResult<ListingListPayload>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<ListingListPayload>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/listings${query}`,
+  )
+}
+
+export async function fetchListing(
+  listingId: string,
+  scopeId?: string | null,
+): Promise<ApiResult<ListingDetail>> {
+  const query = buildQuery({ scope_id: scopeId ?? null })
+  return getJson<ListingDetail>(
+    `/api/v1/listings/${encodeURIComponent(listingId)}${query}`,
+  )
+}
+
 export type AssetPurpose = 'import_source' | 'test_set'
 
 export interface Asset {
