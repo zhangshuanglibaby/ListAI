@@ -577,3 +577,50 @@ uv run pytest tests/test_vision_candidates_contract.py -v
 
 注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；视觉候选不写入任何业务表，
 只使用既有的幂等记录表保存首次响应摘要。
+
+## 25. 知识文档、版本与结构化片段契约测试（不需要 Docker）
+
+```bash
+uv sync
+uv run pytest tests/test_knowledge_documents_contract.py -v
+```
+
+用内存替身替换会话、工作台幂等记录、资料与知识文档存储（解析切分、游标编码与对外载荷直接复用
+`app/knowledge.py` 的真实实现），逐条断言任务 34 的接口契约：
+
+- `POST /api/v1/documents` 返回 201，响应体含非空 `document_id` 与 `version_id`、`status=review_ready`、
+  `title`、`source_type`、`version_label`、64 位小写十六进制 `content_digest`（文档内容 sha256）、
+  `language`、`platform`、`market`、`category`、`access_scope`、`scope_id`、`effective_from`、
+  `source_url`、`failure_reason`（成功为 null）、`active_version_id`（新文档为 null）、`created_at` 与
+  `updated_at`；缺少 `Idempotency-Key` 返回 400，缺少 CSRF 或来源不合法返回 403，未登录返回 401；
+  标题为空、来源类型不合法返回 422，资料不存在返回 404（`code=ASSET_NOT_FOUND`）；
+- 未知生效日期保持为 null（不猜测也不填入当前日期）；`source_url` 原样回传，只作标注，运行时不访问任何外部地址；
+- 相同 `Idempotency-Key` 与相同请求体重试返回原结果（同一 `document_id` 与 `version_id`），
+  相同键但请求体不同返回 409（`code=IDEMPOTENCY_CONFLICT`）；
+- 表格片段同时包含表头、分隔行、字段默认值与适用条件，同一张表不被拆散；标题本身不进入片段内容；
+  `parent_section` 为最近的标题文本；
+- 规则行单独成片且 `rule_number` 为该编号，片段内容保留完整规则正文；术语行单独成片且 `term` 为该术语；
+  `chunk_index` 从 0 开始连续递增，`context.before`/`context.after` 为同一文档同一版本中相邻片段的原文，
+  没有相邻片段时为空字符串；
+- 文档中的操作指令只按资料保存，不被执行；三类来源如实标注并回传；
+- 内容无法解析时仍返回 201，`status=failed` 且 `failure_reason` 非空；该文档的片段接口返回 200 与空数组，
+  损坏文档没有任何可用片段；
+- 片段按文档与版本隔离：同名文档各自独立，跨文档的 `version_id` 读不到任何片段；
+- 新版本初始为 `review_ready`，`active_version_id` 仍指向旧版本；默认只读激活版本，
+  旧版本的片段仍可按 `version_id` 读取；
+- `POST /api/v1/documents/{document_id}/activate` 返回 200，含 `document_id`、`active_version_id`、
+  `previous_active_version_id` 与 `status=active`，切换是原子的；`expected_active_version_id` 与当前激活版本
+  不一致返回 409（`code=REVISION_CONFLICT` 且含 `current_revision`）；目标版本解析失败返回 409
+  （`code=DOCUMENT_PARSE_FAILED`）；目标版本不存在返回 409（`code=VERSION_NOT_READY`）；三种情况都不改变
+  已有激活版本；同键同体重试返回原结果，同键改体返回 409；
+- `GET /api/v1/documents` 支持 `scope_id`、`source_type`、`status`、`cursor` 与 `limit`
+  （默认 20，最大 100，超过或非法返回 422）；`GET /api/v1/documents/{document_id}` 不属于请求范围返回 404
+  （`code=DOCUMENT_NOT_FOUND`）。
+
+前端面板（`apps/web/src/KnowledgeDocumentsPanel.vue`）在同一接口上分别导入三类来源，展示文档、版本、来源、
+摘要、语言、市场、类目、权限、状态、生效日期（未知留空）与来源地址（仅标注），可查看解析状态与失败原因、
+核对片段原文与父章节及上下文，并可激活版本；前端类型检查按第 5 节执行。
+
+注意：本测试用内存替身，不覆盖真实 PostgreSQL 写入与迁移；`knowledge_documents`、
+`knowledge_document_versions` 与 `knowledge_document_chunks` 三张表由
+`apps/api/migrations/versions/0016_knowledge_documents.py` 创建。

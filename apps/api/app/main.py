@@ -102,6 +102,7 @@ from . import (
     extractions,
     image_quality,
     imports,
+    knowledge,
     listings,
     mapping,
     mapping_suggestions,
@@ -732,6 +733,7 @@ async def _validation_error_handler(
         or request.url.path.startswith(TASKS_PATH)
         or request.url.path.startswith(SUPPLIER_PRODUCTS_PATH)
         or request.url.path.startswith(SUPPLIER_SKUS_PATH)
+        or request.url.path.startswith(DOCUMENTS_PATH)
     ):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(INVALID_REQUEST_ERROR, 400)
@@ -4587,3 +4589,411 @@ def create_vision_candidates_endpoint(
         len(outcome.body["rejected"]),
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 知识文档、版本与结构化片段（任务 34） -----------------------------
+
+DOCUMENTS_PATH = "/api/v1/documents"
+DOCUMENT_CREATE_NAMESPACE = "documents:create"
+DOCUMENT_ACTIVATE_NAMESPACE = "documents:activate"
+
+DOCUMENT_NOT_FOUND_ERROR = {
+    "code": "DOCUMENT_NOT_FOUND",
+    "message": "指定的知识文档不存在",
+}
+DOCUMENT_PARSE_FAILED_ERROR = {
+    "code": "DOCUMENT_PARSE_FAILED",
+    "message": "目标版本解析失败，不能作为可用规则",
+}
+VERSION_NOT_READY_ERROR = {
+    "code": "VERSION_NOT_READY",
+    "message": "目标版本不存在或尚未就绪",
+}
+ASSET_NOT_FOUND_FOR_DOCUMENT_ERROR = {
+    "code": "ASSET_NOT_FOUND",
+    "message": "指定的资料不存在",
+}
+
+
+class DocumentCreateRequest(BaseModel):
+    """创建文档或追加版本的请求体；未知生效日期必须保持为 null。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_id: str
+    title: str
+    source_type: str
+    version_label: str
+    language: str
+    platform: str | None = None
+    market: str | None = None
+    category: str | None = None
+    access_scope: str
+    effective_from: str | None = None
+    source_url: str | None = None
+    document_id: str | None = None
+    scope_id: str | None = None
+
+
+class DocumentActivateRequest(BaseModel):
+    """激活版本的请求体；expected_active_version_id 为期望的当前激活版本。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    version_id: str
+    expected_active_version_id: str | None = None
+    scope_id: str | None = None
+
+
+def _document_scope(scope_id: str | None) -> str:
+    """知识文档请求的范围：省略或空值使用当前范围，其余按请求给定的标识限定。"""
+    candidate = (scope_id or "").strip()
+    return candidate or NORMAL_SCOPE_ID
+
+
+def _documents_limit(raw: str | None) -> int | None:
+    """解析分页大小；默认 20，最大 100，非法返回 None。"""
+    if raw is None or not raw.strip():
+        return knowledge.DEFAULT_LIMIT
+    try:
+        value = int(raw.strip())
+    except ValueError:
+        return None
+    if value < 1 or value > knowledge.MAX_LIMIT:
+        return None
+    return value
+
+
+def _optional_text(value: Any) -> str | None:
+    """可空标注字段：空字符串按未提供处理，不猜测任何值。"""
+    if value is None:
+        return None
+    if not isinstance(value, str):
+        return None
+    return value.strip() or None
+
+
+@app.post(DOCUMENTS_PATH)
+def create_document_endpoint(payload: DocumentCreateRequest, request: Request) -> Response:
+    """导入一份本地知识文档，或给已有文档追加一个新版本。
+
+    内容无法解析时仍返回 201，status 为 failed 且失败原因非空；新版本初始为
+    review_ready，未核对的新版本不作为可用规则，已有激活版本不变。
+    来源地址只作标注，运行时不访问任何外部地址；文档中的操作指令只按资料保存。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _document_scope(payload.scope_id)
+    namespace = f"{DOCUMENT_CREATE_NAMESPACE}:{scope_value}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    asset_id = (payload.asset_id or "").strip()
+    title = (payload.title or "").strip()
+    source_type = (payload.source_type or "").strip()
+    version_label = (payload.version_label or "").strip()
+    language = (payload.language or "").strip()
+    access_scope = (payload.access_scope or "").strip()
+    document_id = _optional_text(payload.document_id)
+
+    if (
+        not asset_id
+        or not title
+        or not version_label
+        or not language
+        or not access_scope
+        or source_type not in knowledge.VALID_SOURCE_TYPES
+        or len(title) > knowledge.MAX_TITLE_LENGTH
+        or len(version_label) > knowledge.MAX_VERSION_LABEL_LENGTH
+        or len(language) > knowledge.MAX_LANGUAGE_LENGTH
+        or len(access_scope) > knowledge.MAX_ACCESS_SCOPE_LENGTH
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    if not assets.is_valid_asset_id(asset_id):
+        return _json(ASSET_NOT_FOUND_FOR_DOCUMENT_ERROR, 404)
+
+    try:
+        asset = assets.get_asset(scope_value, asset_id)
+        content = assets.read_asset_content(asset) if asset is not None else None
+    except assets.AssetStoreError:
+        LOGGER.error("document creation failed: asset storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if asset is None:
+        return _json(ASSET_NOT_FOUND_FOR_DOCUMENT_ERROR, 404)
+
+    # 未知生效日期必须保持为 null，不猜测也不填入当前日期；来源地址原样回传，只作标注。
+    effective_from = _optional_text(payload.effective_from)
+    source_url = payload.source_url
+    platform = payload.platform
+    market = payload.market
+    category = payload.category
+
+    try:
+        document, version = knowledge.create_document_version(
+            scope_value,
+            asset_id=asset_id,
+            title=title,
+            source_type=source_type,
+            version_label=version_label,
+            language=language,
+            platform=platform,
+            market=market,
+            category=category,
+            access_scope=access_scope,
+            effective_from=effective_from,
+            source_url=source_url,
+            document_id=document_id,
+            content=content,
+        )
+    except knowledge.DocumentNotFoundError:
+        LOGGER.info("document creation rejected: target document not found in scope")
+        return _json(DOCUMENT_NOT_FOUND_ERROR, 404)
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("document creation failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    try:
+        versions = knowledge.list_versions(scope_value, document.document_id)
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("document creation failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    body = knowledge.document_payload(document, version, versions)
+    LOGGER.info(
+        "document version created (scope=%s, document=%s, status=%s)",
+        scope_value,
+        document.document_id,
+        version.status,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, body)
+
+
+@app.get(DOCUMENTS_PATH)
+def list_documents_endpoint(
+    request: Request,
+    scope_id: str | None = None,
+    source_type: str | None = None,
+    status: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按范围、来源与状态分页列出文档；结果只包含请求范围内的文档。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = _documents_limit(limit)
+    if limit_value is None:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    source_value = (source_type or "").strip() or None
+    if source_value is not None and source_value not in knowledge.VALID_SOURCE_TYPES:
+        return _json(INVALID_QUERY_ERROR, 422)
+    status_value = (status or "").strip() or None
+    if status_value is not None and status_value not in knowledge.VALID_STATUSES:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _document_scope(scope_id)
+
+    try:
+        items, next_cursor = knowledge.list_documents(
+            scope_value, source_value, status_value, cursor, limit_value
+        )
+        payload_items: list[dict[str, Any]] = []
+        for document, version in items:
+            versions = knowledge.list_versions(scope_value, document.document_id)
+            payload_items.append(
+                knowledge.document_payload(document, version, versions)
+            )
+    except knowledge.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("document listing failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json({"items": payload_items, "next_cursor": next_cursor}, 200)
+
+
+@app.get(DOCUMENTS_PATH + "/{document_id}")
+def read_document_endpoint(
+    document_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """按身份读取文档；不属于请求范围返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _document_scope(scope_id)
+
+    try:
+        document = knowledge.get_document(scope_value, document_id)
+        versions = (
+            knowledge.list_versions(scope_value, document_id)
+            if document is not None
+            else []
+        )
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("document lookup failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if document is None:
+        return _json(DOCUMENT_NOT_FOUND_ERROR, 404)
+
+    latest = versions[-1] if versions else None
+    return _json(knowledge.document_payload(document, latest, versions), 200)
+
+
+@app.get(DOCUMENTS_PATH + "/{document_id}/chunks")
+def list_document_chunks_endpoint(
+    document_id: str,
+    request: Request,
+    version_id: str | None = None,
+    scope_id: str | None = None,
+    cursor: str | None = None,
+    limit: str | None = None,
+) -> Response:
+    """按文档与版本列出片段；片段按文档与版本隔离，不混入其他文档或版本。
+
+    缺省读取该文档的激活版本；没有激活版本或解析失败时返回 200 与空列表。
+    """
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    limit_value = _documents_limit(limit)
+    if limit_value is None:
+        return _json(INVALID_QUERY_ERROR, 422)
+
+    scope_value = _document_scope(scope_id)
+
+    try:
+        document = knowledge.get_document(scope_value, document_id)
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("chunk listing failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if document is None:
+        return _json(DOCUMENT_NOT_FOUND_ERROR, 404)
+
+    requested_version = (version_id or "").strip() or None
+    target_version_id = requested_version or document.active_version_id
+    if not target_version_id:
+        return _json({"items": [], "next_cursor": None}, 200)
+
+    try:
+        version = knowledge.get_version(scope_value, document_id, target_version_id)
+        if version is None:
+            return _json({"items": [], "next_cursor": None}, 200)
+        # 解析失败的版本不得返回任何可用片段。
+        if version.status == knowledge.FAILED_STATUS:
+            return _json({"items": [], "next_cursor": None}, 200)
+        records, next_cursor = knowledge.list_chunks(
+            scope_value, document_id, target_version_id, cursor, limit_value
+        )
+        items: list[dict[str, Any]] = []
+        for record in records:
+            before = knowledge.get_chunk_by_index(
+                scope_value, record.version_id, record.chunk_index - 1
+            )
+            after = knowledge.get_chunk_by_index(
+                scope_value, record.version_id, record.chunk_index + 1
+            )
+            items.append(
+                knowledge.chunk_payload(
+                    record,
+                    before.content if before is not None else "",
+                    after.content if after is not None else "",
+                )
+            )
+    except knowledge.InvalidCursorError:
+        return _json(INVALID_QUERY_ERROR, 422)
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("chunk listing failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _json({"items": items, "next_cursor": next_cursor}, 200)
+
+
+@app.post(DOCUMENTS_PATH + "/{document_id}/activate")
+def activate_document_version_endpoint(
+    document_id: str, payload: DocumentActivateRequest, request: Request
+) -> Response:
+    """原子切换激活版本；任何失败都不改变已有激活版本。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _document_scope(payload.scope_id)
+    namespace = f"{DOCUMENT_ACTIVATE_NAMESPACE}:{scope_value}:{document_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    version_id = (payload.version_id or "").strip()
+    if not version_id:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    expected = (payload.expected_active_version_id or "").strip() or None
+
+    try:
+        result = knowledge.activate_version(
+            scope_value, document_id, version_id, expected
+        )
+    except knowledge.RevisionConflictError as exc:
+        LOGGER.info("document activation rejected: revision conflict")
+        return _json(
+            {
+                "code": REVISION_CONFLICT_CODE,
+                "message": "激活版本已变化，本次激活未写入",
+                "document_id": document_id,
+                "expected_active_version_id": expected,
+                "current_revision": exc.current_active_version_id,
+                "current_active_version_id": exc.current_active_version_id,
+            },
+            409,
+        )
+    except knowledge.DocumentParseFailedError:
+        LOGGER.info("document activation rejected: target version parse failed")
+        return _json({**DOCUMENT_PARSE_FAILED_ERROR, "document_id": document_id}, 409)
+    except knowledge.VersionNotReadyError:
+        LOGGER.info("document activation rejected: target version not ready")
+        return _json({**VERSION_NOT_READY_ERROR, "document_id": document_id}, 409)
+    except knowledge.KnowledgeStoreError:
+        LOGGER.error("document activation failed: knowledge storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if result is None:
+        return _json(DOCUMENT_NOT_FOUND_ERROR, 404)
+
+    body = {
+        "document_id": result.document_id,
+        "active_version_id": result.active_version_id,
+        "previous_active_version_id": result.previous_active_version_id,
+        "status": result.status,
+    }
+    LOGGER.info(
+        "document version activated (scope=%s, document=%s, version=%s)",
+        scope_value,
+        document_id,
+        version_id,
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, body)

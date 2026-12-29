@@ -8,6 +8,7 @@ import AttributeDraftPanel from './AttributeDraftPanel.vue'
 import ListingPanel from './ListingPanel.vue'
 import SupplierLinksPanel from './SupplierLinksPanel.vue'
 import VisionCandidatePanel from './VisionCandidatePanel.vue'
+import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel.vue'
 import {
   archiveProduct,
   createDemo,
@@ -1979,6 +1980,11 @@ onMounted(() => {
               :csrf-token="session?.csrf_token ?? ''"
               :suppliers="supplierItems"
               :products="productItems"
+            />
+
+            <KnowledgeDocumentsPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
             />
 
             <h3>待办</h3>
