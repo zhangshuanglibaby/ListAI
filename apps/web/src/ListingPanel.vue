@@ -8,6 +8,7 @@ import {
   type ListingListItem,
   type ListingVariant,
 } from './api'
+import ListingPricePanel from './ListingPricePanel.vue'
 
 const props = defineProps<{
   productId: string
@@ -69,6 +70,12 @@ async function load() {
   if (first) {
     await openDetail(first.listing_id)
   }
+}
+
+// 售价写入成功后重新读取服务端状态：界面不自行推断确认结果。
+async function onPriceChanged() {
+  message.value = ''
+  await load()
 }
 
 async function openDetail(listingId: string) {
@@ -157,6 +164,15 @@ watch(
         }}</span>；
         修订：<span data-testid="listing-revision">{{ item.revision }}</span>；
         售价：<span data-testid="listing-price">{{ priceLabel(item.price) }}</span>
+        <p
+          v-if="item.price_summary && !item.price_summary.price_complete"
+          class="warning"
+          data-testid="listing-price-blocking"
+        >
+          PRICE_REQUIRED 阻断：整款缺价，缺价 SKU：{{
+            item.price_summary.missing_sku_ids.join('、')
+          }}
+        </p>
         <p v-if="item.variants_outdated" class="warning" data-testid="listing-variants-outdated">
           当前在册 SKU 集合与刊登快照不一致：请核对变体集合。快照不会被自动改写，也不会自动补建或删除变体。
         </p>
@@ -197,6 +213,15 @@ watch(
       <p v-if="detail.variants.length === 0" class="meta" data-testid="listing-variants-empty">
         快照中没有任何变体。
       </p>
+
+      <ListingPricePanel
+        :listing-id="detail.listing_id"
+        :scope-id="props.scopeId"
+        :csrf-token="props.csrfToken"
+        :revision="detail.revision"
+        :summary="detail.price_summary ?? null"
+        @changed="onPriceChanged"
+      />
     </div>
   </section>
 </template>

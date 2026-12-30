@@ -214,18 +214,20 @@ function newIdempotencyKey(): string {
   return `idem-${Date.now()}-${Math.random().toString(16).slice(2)}`
 }
 
-async function postJson<T>(
+async function writeJson<T>(
+  method: 'POST' | 'PATCH',
   path: string,
   body: unknown,
   csrfToken: string,
+  idempotencyKey?: string,
 ): Promise<ApiResult<T>> {
   try {
     const response = await fetch(path, {
-      method: 'POST',
+      method,
       headers: {
         'content-type': 'application/json',
         accept: 'application/json',
-        'Idempotency-Key': newIdempotencyKey(),
+        'Idempotency-Key': idempotencyKey || newIdempotencyKey(),
         'X-CSRF-Token': csrfToken,
       },
       credentials: 'same-origin',
@@ -243,6 +245,14 @@ async function postJson<T>(
   } catch {
     return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
   }
+}
+
+async function postJson<T>(
+  path: string,
+  body: unknown,
+  csrfToken: string,
+): Promise<ApiResult<T>> {
+  return writeJson<T>('POST', path, body, csrfToken)
 }
 
 export async function fetchSettings(): Promise<ApiResult<SettingsPayload>> {
@@ -593,6 +603,57 @@ export interface ListingVariant {
   options: ListingVariantOption[]
 }
 
+// 变体美元售价（任务 27）：金额与确认决定分列，草稿允许缺价。
+export interface ListingVariantPriceEntry {
+  sku_id: string
+  options?: ListingVariantOption[]
+  price: string | null
+  currency: string
+  price_confirmed: boolean
+  confirmed_by: string | null
+  confirmed_at: string | null
+  confirmed_revision: number | null
+  revision: number
+}
+
+export interface ListingPriceSummary {
+  rule: string
+  currency: string
+  total_variants: number
+  confirmed_count: number
+  missing_sku_ids: string[]
+  unpriced_sku_ids: string[]
+  unconfirmed_sku_ids: string[]
+  price_complete: boolean
+  blocking_rule: string | null
+  variants: ListingVariantPriceEntry[]
+}
+
+export interface ListingPricePlanTarget {
+  sku_id: string
+  old_price: string | null
+  new_price: string
+  changed: boolean
+  requires_reconfirm?: boolean
+  already_confirmed?: boolean
+}
+
+export interface ListingPricePlan {
+  mode: 'save' | 'confirm'
+  currency: string
+  target_count: number
+  changed_count: number
+  targets: ListingPricePlanTarget[]
+  requires_reconfirm_sku_ids: string[]
+  untouched_sku_ids: string[]
+  listing_id?: string
+  revision?: number
+  expected_revision?: number | null
+  stale?: boolean
+  price_complete?: boolean
+  missing_sku_ids?: string[]
+}
+
 export interface Listing {
   listing_id: string
   product_id: string
@@ -611,6 +672,7 @@ export interface Listing {
 export interface ListingListItem extends Listing {
   product_status: string
   variants_outdated: boolean
+  price_summary?: ListingPriceSummary
 }
 
 export interface ListingListPayload {
@@ -620,6 +682,80 @@ export interface ListingListPayload {
 
 export interface ListingDetail extends Listing {
   variant_check_required: boolean
+  price_summary?: ListingPriceSummary
+}
+
+// 批量预览：只读，先展示目标、数量、旧值与新值。
+export async function previewVariantPrices(params: {
+  listingId: string
+  csrfToken: string
+  scopeId?: string | null
+  mode: 'save' | 'confirm'
+  expectedRevision?: number | null
+  prices?: { sku_id: string; price: string }[]
+  skuIds?: string[]
+  idempotencyKey?: string
+}): Promise<ApiResult<ListingPricePlan>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return writeJson<ListingPricePlan>(
+    'POST',
+    `/api/v1/listings/${encodeURIComponent(params.listingId)}/variant-prices/preview${query}`,
+    {
+      mode: params.mode,
+      expected_revision: params.expectedRevision ?? null,
+      currency: 'USD',
+      prices: params.prices ?? [],
+      sku_ids: params.skuIds ?? [],
+    },
+    params.csrfToken,
+    params.idempotencyKey,
+  )
+}
+
+// 保存金额：保存不等于确认，金额变更会作废原确认。
+export async function saveVariantPrices(params: {
+  listingId: string
+  csrfToken: string
+  scopeId?: string | null
+  expectedRevision: number
+  prices: { sku_id: string; price: string }[]
+  idempotencyKey?: string
+}): Promise<ApiResult<ListingDetail>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return writeJson<ListingDetail>(
+    'PATCH',
+    `/api/v1/listings/${encodeURIComponent(params.listingId)}/variant-prices${query}`,
+    {
+      expected_revision: params.expectedRevision,
+      currency: 'USD',
+      prices: params.prices,
+    },
+    params.csrfToken,
+    params.idempotencyKey,
+  )
+}
+
+// 确认决定：确认的是当前已保存的金额，记录确认人、时间与版本。
+export async function confirmVariantPrices(params: {
+  listingId: string
+  csrfToken: string
+  scopeId?: string | null
+  expectedRevision: number
+  skuIds: string[]
+  idempotencyKey?: string
+}): Promise<ApiResult<ListingDetail>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return writeJson<ListingDetail>(
+    'POST',
+    `/api/v1/listings/${encodeURIComponent(params.listingId)}/variant-prices/confirm${query}`,
+    {
+      expected_revision: params.expectedRevision,
+      currency: 'USD',
+      sku_ids: params.skuIds,
+    },
+    params.csrfToken,
+    params.idempotencyKey,
+  )
 }
 
 export async function createListing(params: {

@@ -1,9 +1,11 @@
-"""模拟美国站刊登与销售变体契约测试（不需要 Docker）。
+"""模拟美国站刊登、销售变体与变体美元售价契约测试（不需要 Docker）。
 
-用内存替身替换会话、工作台、商品、SKU 与刊登存储（handle 生成、变体映射与快照比较
-直接复用 ``app/listings.py`` 的真实实现），逐条断言任务 26 的接口契约：
+用内存替身替换会话、工作台、商品、SKU 与刊登存储（handle 生成、变体映射、快照比较
+与售价写入直接复用 ``app/listings.py`` 的真实实现），逐条断言任务 26 与任务 27 的接口契约：
 同一商品只创建一份刊登、handle 稳定且站内唯一、变体与在册 SKU 一一映射、
-不补笛卡尔积组合、无选项不编造选项、历史快照不变与核对提示。
+不补笛卡尔积组合、无选项不编造选项、历史快照不变与核对提示；
+以及售价按 PRICE_REQUIRED 校验、批量操作先展示目标与旧值新值、保存与确认可区分、
+确认人时间版本可追溯、同键重放不重复确认、旧版本写入冲突、供货变更不静默改价。
 """
 
 from __future__ import annotations
@@ -17,10 +19,12 @@ from typing import Any, Iterator
 import pytest
 from fastapi.testclient import TestClient
 
+import app.listing_prices as listing_prices_module
 import app.listings as listings_module
 import app.main as main
 import app.products as products_module
 import app.skus as skus_module
+import app.supplier_links as supplier_links_module
 import app.workspace as workspace_module
 from app.security import PBKDF2_ITERATIONS
 from app.sessions import SessionRecord
@@ -153,6 +157,8 @@ class FakeProducts:
     ProductStoreError = products_module.ProductStoreError
     DRAFT_STATUS = products_module.DRAFT_STATUS
     ARCHIVED_STATUS = products_module.ARCHIVED_STATUS
+    MAX_NAME_LENGTH = products_module.MAX_NAME_LENGTH
+    MAX_INTERNAL_CODE_LENGTH = products_module.MAX_INTERNAL_CODE_LENGTH
 
     def __init__(self) -> None:
         self.rows: dict[str, products_module.ProductRecord] = {}
@@ -344,6 +350,7 @@ class FakeListings:
     ListingStoreError = listings_module.ListingStoreError
     InvalidCursorError = listings_module.InvalidCursorError
     ListingAlreadyExistsError = listings_module.ListingAlreadyExistsError
+    ListingRevisionConflictError = listings_module.ListingRevisionConflictError
 
     DEFAULT_LIMIT = listings_module.DEFAULT_LIMIT
     MAX_LIMIT = listings_module.MAX_LIMIT
@@ -357,8 +364,11 @@ class FakeListings:
 
     def __init__(self) -> None:
         self.rows: dict[str, listings_module.ListingRecord] = {}
+        self.price_rows: dict[tuple[str, str], listings_module.VariantPriceRecord] = {}
         self.write_calls = 0
+        self.price_write_calls = 0
         self._counter = 0
+        self._price_counter = 0
 
     def create_listing(
         self,
@@ -450,6 +460,111 @@ class FakeListings:
         )
         return page, next_cursor
 
+    # --- 变体美元售价（任务 27） ---------------------------------------
+
+    def get_variant_prices(
+        self, scope_id: str, listing_id: str
+    ) -> tuple[listings_module.VariantPriceRecord, ...]:
+        return tuple(
+            sorted(
+                (
+                    row
+                    for (row_listing_id, _sku), row in self.price_rows.items()
+                    if row_listing_id == (listing_id or "").strip()
+                    and row.listing_id == (listing_id or "").strip()
+                ),
+                key=lambda row: row.sku_id,
+            )
+        )
+
+    def write_variant_prices(
+        self,
+        scope_id: str,
+        listing_id: str,
+        *,
+        expected_revision: int,
+        states: dict[str, Any],
+    ) -> listings_module.VariantPriceWriteResult:
+        candidate = (listing_id or "").strip()
+        record = self.rows.get(candidate)
+        if record is None or record.scope_id != scope_id:
+            raise self.ListingStoreError("listing storage unavailable")
+        if int(record.revision) != int(expected_revision):
+            raise self.ListingRevisionConflictError(int(record.revision))
+        now = datetime.now(timezone.utc)
+        for sku_id in sorted(states):
+            state = states[sku_id]
+            self._price_counter += 1
+            self.price_rows[(candidate, str(sku_id))] = listings_module.VariantPriceRecord(
+                listing_id=candidate,
+                sku_id=str(sku_id),
+                price=getattr(state, "price", None),
+                currency=str(getattr(state, "currency", "USD")),
+                confirmed_by=getattr(state, "confirmed_by", None),
+                confirmed_at=getattr(state, "confirmed_at", None),
+                confirmed_revision=getattr(state, "confirmed_revision", None),
+                revision=int(getattr(state, "revision", 1) or 1),
+                updated_at=now + timedelta(microseconds=self._price_counter),
+            )
+        # 刊登修订号随每次写入加 1：任何针对旧版本的写入都变成冲突。
+        updated = listings_module.ListingRecord(
+            listing_id=record.listing_id,
+            scope_id=record.scope_id,
+            product_id=record.product_id,
+            handle=record.handle,
+            market=record.market,
+            channel=record.channel,
+            status=record.status,
+            price=record.price,
+            variants=record.variants,
+            revision=int(record.revision) + 1,
+            created_at=record.created_at,
+            updated_at=now,
+        )
+        self.rows[candidate] = updated
+        self.price_write_calls += 1
+        return listings_module.VariantPriceWriteResult(
+            listing=updated, prices=self.get_variant_prices(scope_id, candidate)
+        )
+
+
+class FakeSupplierLinks:
+    """内存货源存储：只提供供货修订接口用到的最小表面。"""
+
+    SupplierLinksStoreError = supplier_links_module.SupplierLinksStoreError
+    RevisionConflictError = supplier_links_module.RevisionConflictError
+    InvalidPriceError = supplier_links_module.InvalidPriceError
+    InvalidStockError = supplier_links_module.InvalidStockError
+
+    CURRENCY_CNY = supplier_links_module.CURRENCY_CNY
+
+    normalize_price = staticmethod(supplier_links_module.normalize_price)
+    normalize_stock = staticmethod(supplier_links_module.normalize_stock)
+
+    def __init__(self) -> None:
+        self.revisions = 0
+
+    def create_offer_revision(
+        self,
+        scope_id: str,
+        supplier_sku_id: str,
+        price: str,
+        currency: str,
+        stock: int | None,
+        expected_revision: int,
+    ) -> Any:
+        self.revisions += 1
+        return supplier_links_module.OfferRevisionRecord(
+            offer_revision_id=f"ofr-{self.revisions:04d}",
+            scope_id=scope_id,
+            supplier_sku_id=supplier_sku_id,
+            revision=int(expected_revision) + 1,
+            price=price,
+            currency=currency,
+            stock=stock,
+            created_at=datetime.now(timezone.utc),
+        )
+
 
 @dataclass
 class Admin:
@@ -475,6 +590,25 @@ class Admin:
         if headers:
             merged.update(headers)
         return self.client.post(path, json=body if body is not None else {}, headers=merged)
+
+    def patch(
+        self,
+        path: str,
+        body: dict[str, Any] | None = None,
+        idem_key: str | None = "idem-default",
+        headers: dict[str, str] | None = None,
+    ):
+        merged: dict[str, str] = {
+            "Origin": ALLOWED_ORIGIN,
+            main.CSRF_HEADER_NAME: self.csrf,
+        }
+        if idem_key is not None:
+            merged[main.IDEMPOTENCY_HEADER_NAME] = idem_key
+        if headers:
+            merged.update(headers)
+        return self.client.patch(
+            path, json=body if body is not None else {}, headers=merged
+        )
 
 
 @pytest.fixture()
@@ -569,8 +703,15 @@ def register_backpack_skus(admin: Admin, product_id: str) -> list[dict[str, Any]
     return created
 
 
-def create_listing(admin: Admin, product_id: str, idem_key: str):
-    return admin.post(f"{PRODUCTS_PATH}/{product_id}/listings", {}, idem_key)
+def create_listing(
+    admin: Admin,
+    product_id: str,
+    idem_key: str,
+    headers: dict[str, str] | None = None,
+):
+    return admin.post(
+        f"{PRODUCTS_PATH}/{product_id}/listings", {}, idem_key, headers=headers
+    )
 
 
 def collect_keys(value: Any, found: set[str] | None = None) -> set[str]:
@@ -913,3 +1054,727 @@ def test_repeat_post_never_creates_a_second_listing(
     listed = admin.get(f"{PRODUCTS_PATH}/{product_id}/listings").json()
     assert len(listed["items"]) == 1
     assert listed["items"][0]["listing_id"] == first.json()["listing_id"]
+
+
+# --- 变体美元售价（任务 27） -------------------------------------------
+
+PRICES_PATH = "/variant-prices"
+CONFIRM_PATH = "/variant-prices/confirm"
+PREVIEW_PATH = "/variant-prices/preview"
+
+
+def _backpack_listing(admin: Admin, idem_key: str = "idem-listing") -> dict[str, Any]:
+    """建一款五规格背包并创建刊登草稿；返回刊登响应体。"""
+    product = create_product(admin, "双肩背包", "BP-001", "idem-product")
+    product_id = product["product_id"]
+    register_backpack_skus(admin, product_id)
+    created = create_listing(admin, product_id, idem_key)
+    assert created.status_code == 201, created.text
+    return created.json()
+
+
+def _sku_ids(listing: dict[str, Any]) -> list[str]:
+    return [variant["sku_id"] for variant in listing["variants"]]
+
+
+def _price_path(listing_id: str, suffix: str = PRICES_PATH) -> str:
+    return f"{LISTINGS_PATH}/{listing_id}{suffix}"
+
+
+def save_prices(
+    admin: Admin,
+    listing_id: str,
+    expected_revision: int,
+    prices: list[dict[str, Any]],
+    idem_key: str,
+    currency: Any = "USD",
+):
+    return admin.patch(
+        _price_path(listing_id),
+        {
+            "expected_revision": expected_revision,
+            "currency": currency,
+            "prices": prices,
+        },
+        idem_key,
+    )
+
+
+def confirm_prices(
+    admin: Admin,
+    listing_id: str,
+    expected_revision: int,
+    sku_ids: list[str],
+    idem_key: str,
+    currency: Any = "USD",
+):
+    return admin.post(
+        _price_path(listing_id, CONFIRM_PATH),
+        {
+            "expected_revision": expected_revision,
+            "currency": currency,
+            "sku_ids": sku_ids,
+        },
+        idem_key,
+    )
+
+
+def preview_prices(
+    admin: Admin,
+    listing_id: str,
+    body: dict[str, Any],
+):
+    return admin.post(_price_path(listing_id, PREVIEW_PATH), body, None)
+
+
+def test_price_endpoints_require_admin_session(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    anonymous = TestClient(main.app)
+    anonymous.cookies.clear()
+    body = {"expected_revision": 1, "currency": "USD", "prices": []}
+    assert anonymous.post(_price_path(listing_id, PREVIEW_PATH), json=body).status_code == 401
+    assert anonymous.patch(_price_path(listing_id), json=body).status_code == 401
+    assert (
+        anonymous.post(
+            _price_path(listing_id, CONFIRM_PATH),
+            json={"expected_revision": 1, "currency": "USD", "sku_ids": []},
+        ).status_code
+        == 401
+    )
+
+
+def test_price_writes_require_idempotency_key_and_write_guards(
+    admin: Admin, fake_listings: FakeListings
+) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    missing_key = admin.patch(
+        _price_path(listing_id),
+        {
+            "expected_revision": 1,
+            "currency": "USD",
+            "prices": [{"sku_id": sku_id, "price": "19.99"}],
+        },
+        None,
+    )
+    assert missing_key.status_code == 400
+
+    missing_csrf = admin.client.patch(
+        _price_path(listing_id),
+        json={
+            "expected_revision": 1,
+            "currency": "USD",
+            "prices": [{"sku_id": sku_id, "price": "19.99"}],
+        },
+        headers={
+            "Origin": ALLOWED_ORIGIN,
+            main.IDEMPOTENCY_HEADER_NAME: "idem-guard",
+        },
+    )
+    assert missing_csrf.status_code == 403
+
+    bad_origin = admin.patch(
+        _price_path(listing_id),
+        {
+            "expected_revision": 1,
+            "currency": "USD",
+            "prices": [{"sku_id": sku_id, "price": "19.99"}],
+        },
+        "idem-guard",
+        headers={"Origin": "https://evil.example"},
+    )
+    assert bad_origin.status_code == 403
+
+    # 被拒绝的写请求不得留下任何售价记录，也不得推进修订
+    assert fake_listings.price_rows == {}
+    assert fake_listings.price_write_calls == 0
+    assert admin.get(f"{LISTINGS_PATH}/{listing_id}").json()["revision"] == 1
+
+
+def test_draft_starts_without_any_price(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+
+    detail = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    summary = detail["price_summary"]
+    assert summary["rule"] == "PRICE_REQUIRED"
+    assert summary["currency"] == "USD"
+    assert summary["total_variants"] == len(listing["variants"])
+    assert summary["confirmed_count"] == 0
+    assert summary["price_complete"] is False
+    assert summary["blocking_rule"] == "PRICE_REQUIRED"
+    assert sorted(summary["missing_sku_ids"]) == sorted(_sku_ids(listing))
+    assert sorted(summary["unpriced_sku_ids"]) == sorted(_sku_ids(listing))
+    for entry in summary["variants"]:
+        assert entry["price"] is None
+        assert entry["price_confirmed"] is False
+        assert entry["confirmed_by"] is None
+        assert entry["confirmed_at"] is None
+
+
+@pytest.mark.parametrize(
+    ("amount", "reason"),
+    [
+        (None, "PRICE_REQUIRED"),
+        ("", "PRICE_REQUIRED"),
+        ("   ", "PRICE_REQUIRED"),
+        ("0", "PRICE_NOT_POSITIVE"),
+        ("0.00", "PRICE_NOT_POSITIVE"),
+        ("-1", "PRICE_NOT_POSITIVE"),
+        ("-0.01", "PRICE_NOT_POSITIVE"),
+        ("1.234", "PRICE_TOO_MANY_DECIMALS"),
+        ("9.999", "PRICE_TOO_MANY_DECIMALS"),
+        ("abc", "PRICE_NOT_DECIMAL"),
+        ("1e3", "PRICE_NOT_DECIMAL"),
+        ("$5", "PRICE_NOT_DECIMAL"),
+        ("1,234.50", "PRICE_NOT_DECIMAL"),
+        ("NaN", "PRICE_NOT_DECIMAL"),
+        ("Infinity", "PRICE_NOT_DECIMAL"),
+        (5, "PRICE_NOT_DECIMAL"),
+        (True, "PRICE_NOT_DECIMAL"),
+    ],
+)
+def test_invalid_prices_are_rejected_without_writing(
+    admin: Admin, fake_listings: FakeListings, amount: Any, reason: str
+) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    response = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": amount}], f"idem-{reason}"
+    )
+    assert response.status_code == 422, response.text
+    body = response.json()
+    # 空值按 PRICE_REQUIRED 阻断；其余按非法价格拒绝。
+    expected_code = "PRICE_REQUIRED" if reason == "PRICE_REQUIRED" else "INVALID_PRICE"
+    assert body["code"] == expected_code
+    assert body["field_errors"] == [{"sku_id": sku_id, "reason": reason}]
+    # 非法价格不写入任何记录，也不推进修订
+    assert fake_listings.price_rows == {}
+    assert fake_listings.price_write_calls == 0
+    detail = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    assert detail["revision"] == 1
+    assert detail["price_summary"]["price_complete"] is False
+
+
+def test_valid_price_is_normalized_to_two_decimals(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    response = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": " 19.9 "}], "idem-save"
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert body["saved_sku_ids"] == [sku_id]
+    assert body["revision"] == 2
+    entries = {entry["sku_id"]: entry for entry in body["price_summary"]["variants"]}
+    assert entries[sku_id]["price"] == "19.90"
+    assert entries[sku_id]["currency"] == "USD"
+    # 保存金额不等于确认：金额已写入，但确认决定仍为空。
+    assert entries[sku_id]["price_confirmed"] is False
+    assert entries[sku_id]["confirmed_by"] is None
+    assert entries[sku_id]["confirmed_at"] is None
+    # 未选变体保持缺价
+    assert sorted(body["price_summary"]["unpriced_sku_ids"]) == sorted(
+        other for other in _sku_ids(listing) if other != sku_id
+    )
+
+
+def test_currency_must_be_explicitly_usd(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    for index, currency in enumerate(["CNY", "EUR", "", None, "us dollars"], start=1):
+        response = save_prices(
+            admin,
+            listing_id,
+            1,
+            [{"sku_id": sku_id, "price": "19.99"}],
+            f"idem-currency-{index}",
+            currency=currency,
+        )
+        assert response.status_code == 422, response.text
+        body = response.json()
+        assert body["code"] == "INVALID_CURRENCY"
+        assert body["field_errors"] == [
+            {"sku_id": None, "reason": "CURRENCY_NOT_USD"}
+        ]
+
+    # 小写 usd 归一为 USD
+    ok = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": sku_id, "price": "19.99"}],
+        "idem-currency-usd",
+        currency="usd",
+    )
+    assert ok.status_code == 200, ok.text
+
+
+def test_unknown_and_duplicate_variants_are_rejected(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    unknown = save_prices(
+        admin, listing_id, 1, [{"sku_id": "sku-9999", "price": "1.00"}], "idem-unknown"
+    )
+    assert unknown.status_code == 422
+    assert unknown.json()["code"] == "UNKNOWN_VARIANT"
+    assert unknown.json()["field_errors"] == [
+        {"sku_id": "sku-9999", "reason": "UNKNOWN_VARIANT"}
+    ]
+
+    duplicate = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": sku_id, "price": "1.00"}, {"sku_id": sku_id, "price": "2.00"}],
+        "idem-duplicate",
+    )
+    assert duplicate.status_code == 422
+    assert duplicate.json()["code"] == "DUPLICATE_VARIANT"
+    assert duplicate.json()["field_errors"] == [
+        {"sku_id": sku_id, "reason": "DUPLICATE_VARIANT"}
+    ]
+
+
+def test_empty_selection_is_rejected(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+
+    empty_save = save_prices(admin, listing_id, 1, [], "idem-empty-save")
+    assert empty_save.status_code == 422
+    assert empty_save.json()["code"] == "EMPTY_SELECTION"
+
+    empty_confirm = confirm_prices(admin, listing_id, 1, [], "idem-empty-confirm")
+    assert empty_confirm.status_code == 422
+    assert empty_confirm.json()["code"] == "EMPTY_SELECTION"
+
+
+def test_batch_preview_shows_targets_counts_old_and_new_values(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_ids = _sku_ids(listing)
+    selected = sku_ids[:3]
+
+    # 先给其中一条存一个旧值
+    first = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": selected[0], "price": "10.00"}],
+        "idem-seed",
+    )
+    assert first.status_code == 200, first.text
+    revision = first.json()["revision"]
+
+    preview = preview_prices(
+        admin,
+        listing_id,
+        {
+            "mode": "save",
+            "expected_revision": revision,
+            "currency": "USD",
+            "prices": [
+                {"sku_id": selected[0], "price": "12.50"},
+                {"sku_id": selected[1], "price": "12.50"},
+                {"sku_id": selected[2], "price": "9.90"},
+            ],
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    body = preview.json()
+    assert body["mode"] == "save"
+    assert body["currency"] == "USD"
+    assert body["target_count"] == 3
+    assert body["changed_count"] == 3
+    assert body["stale"] is False
+    targets = {target["sku_id"]: target for target in body["targets"]}
+    assert targets[selected[0]]["old_price"] == "10.00"
+    assert targets[selected[0]]["new_price"] == "12.50"
+    assert targets[selected[0]]["changed"] is True
+    assert targets[selected[1]]["old_price"] is None
+    assert targets[selected[1]]["new_price"] == "12.50"
+    # 未选变体列在 untouched 里，且不被写入
+    assert sorted(body["untouched_sku_ids"]) == sorted(sku_ids[3:])
+    # 预览是只读的：不推进修订，不写入任何记录
+    assert admin.get(f"{LISTINGS_PATH}/{listing_id}").json()["revision"] == revision
+
+
+def test_batch_save_does_not_touch_unselected_variants(
+    admin: Admin, fake_listings: FakeListings
+) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_ids = _sku_ids(listing)
+    selected = sku_ids[:2]
+    untouched = sku_ids[2:]
+
+    response = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": sku_id, "price": "15.00"} for sku_id in selected],
+        "idem-batch",
+    )
+    assert response.status_code == 200, response.text
+    body = response.json()
+    assert sorted(body["saved_sku_ids"]) == sorted(selected)
+
+    stored = {row.sku_id for row in fake_listings.price_rows.values()}
+    assert stored == set(selected)
+    detail = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    entries = {entry["sku_id"]: entry for entry in detail["price_summary"]["variants"]}
+    for sku_id in selected:
+        assert entries[sku_id]["price"] == "15.00"
+    for sku_id in untouched:
+        assert entries[sku_id]["price"] is None
+        assert entries[sku_id]["price_confirmed"] is False
+
+
+def test_confirm_requires_a_saved_amount(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    response = confirm_prices(admin, listing_id, 1, [sku_id], "idem-confirm-unsaved")
+    assert response.status_code == 422, response.text
+    body = response.json()
+    assert body["code"] == "PRICE_REQUIRED"
+    assert body["field_errors"] == [{"sku_id": sku_id, "reason": "PRICE_NOT_SAVED"}]
+
+
+def test_confirm_records_actor_time_and_version(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    saved = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save"
+    )
+    assert saved.status_code == 200, saved.text
+
+    confirmed = confirm_prices(admin, listing_id, 2, [sku_id], "idem-confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    body = confirmed.json()
+    assert body["confirmed_sku_ids"] == [sku_id]
+    assert body["revision"] == 3
+    entry = next(
+        item
+        for item in body["price_summary"]["variants"]
+        if item["sku_id"] == sku_id
+    )
+    assert entry["price"] == "19.99"
+    assert entry["price_confirmed"] is True
+    assert entry["confirmed_by"] == ADMIN_USERNAME
+    assert isinstance(entry["confirmed_at"], str) and entry["confirmed_at"]
+    # 确认绑定写入时的刊登版本
+    assert entry["confirmed_revision"] == 3
+
+
+def test_four_of_five_confirmed_leaves_listing_missing_price(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_ids = _sku_ids(listing)
+    four = sku_ids[:4]
+    leftover = sku_ids[4]
+
+    saved = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": sku_id, "price": "20.00"} for sku_id in four],
+        "idem-save-four",
+    )
+    assert saved.status_code == 200, saved.text
+    confirmed = confirm_prices(admin, listing_id, 2, four, "idem-confirm-four")
+    assert confirmed.status_code == 200, confirmed.text
+
+    detail = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    summary = detail["price_summary"]
+    assert summary["total_variants"] == 5
+    assert summary["confirmed_count"] == 4
+    assert summary["price_complete"] is False
+    assert summary["blocking_rule"] == "PRICE_REQUIRED"
+    # 列表直接指出整款缺价的具体 SKU
+    assert summary["missing_sku_ids"] == [leftover]
+    assert summary["unpriced_sku_ids"] == [leftover]
+
+    listed = admin.get(f"{PRODUCTS_PATH}/{detail['product_id']}/listings").json()
+    item_summary = listed["items"][0]["price_summary"]
+    assert item_summary["price_complete"] is False
+    assert item_summary["missing_sku_ids"] == [leftover]
+
+    # 补齐第五条后该问题解除
+    filled = save_prices(
+        admin,
+        listing_id,
+        detail["revision"],
+        [{"sku_id": leftover, "price": "21.50"}],
+        "idem-save-fifth",
+    )
+    assert filled.status_code == 200, filled.text
+    confirmed_fifth = confirm_prices(
+        admin, listing_id, filled.json()["revision"], [leftover], "idem-confirm-fifth"
+    )
+    assert confirmed_fifth.status_code == 200, confirmed_fifth.text
+
+    resolved = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()["price_summary"]
+    assert resolved["confirmed_count"] == 5
+    assert resolved["price_complete"] is True
+    assert resolved["blocking_rule"] is None
+    assert resolved["missing_sku_ids"] == []
+    assert resolved["unpriced_sku_ids"] == []
+    assert resolved["unconfirmed_sku_ids"] == []
+
+
+def test_changing_a_confirmed_amount_requires_reconfirmation(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    saved = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save"
+    )
+    assert saved.status_code == 200
+    confirmed = confirm_prices(admin, listing_id, 2, [sku_id], "idem-confirm")
+    assert confirmed.status_code == 200
+    revision = confirmed.json()["revision"]
+
+    # 批量预览必须提示该变体需要重新确认
+    preview = preview_prices(
+        admin,
+        listing_id,
+        {
+            "mode": "save",
+            "expected_revision": revision,
+            "currency": "USD",
+            "prices": [{"sku_id": sku_id, "price": "24.00"}],
+        },
+    )
+    assert preview.status_code == 200, preview.text
+    preview_body = preview.json()
+    assert preview_body["targets"][0]["old_price"] == "19.99"
+    assert preview_body["targets"][0]["new_price"] == "24.00"
+    assert preview_body["targets"][0]["requires_reconfirm"] is True
+    assert preview_body["requires_reconfirm_sku_ids"] == [sku_id]
+
+    changed = save_prices(
+        admin, listing_id, revision, [{"sku_id": sku_id, "price": "24.00"}], "idem-change"
+    )
+    assert changed.status_code == 200, changed.text
+    entry = next(
+        item
+        for item in changed.json()["price_summary"]["variants"]
+        if item["sku_id"] == sku_id
+    )
+    # 金额变更后原确认立即失效：必须重新确认
+    assert entry["price"] == "24.00"
+    assert entry["price_confirmed"] is False
+    assert entry["confirmed_by"] is None
+    assert entry["confirmed_at"] is None
+    assert entry["confirmed_revision"] is None
+    summary = changed.json()["price_summary"]
+    assert summary["unconfirmed_sku_ids"] == [sku_id]
+    assert summary["price_complete"] is False
+
+
+def test_saving_the_same_amount_keeps_the_confirmation(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    save_prices(admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save")
+    confirmed = confirm_prices(admin, listing_id, 2, [sku_id], "idem-confirm")
+    revision = confirmed.json()["revision"]
+
+    # 同金额再次保存：不构成变更，确认决定保留
+    again = save_prices(
+        admin, listing_id, revision, [{"sku_id": sku_id, "price": "19.99"}], "idem-again"
+    )
+    assert again.status_code == 200, again.text
+    body = again.json()
+    assert body["saved_sku_ids"] == []
+    entry = next(
+        item for item in body["price_summary"]["variants"] if item["sku_id"] == sku_id
+    )
+    assert entry["price_confirmed"] is True
+    assert entry["confirmed_by"] == ADMIN_USERNAME
+
+
+def test_stale_revision_write_conflicts(admin: Admin, fake_listings: FakeListings) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_ids = _sku_ids(listing)
+
+    first = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": sku_ids[0], "price": "10.00"}],
+        "idem-first",
+    )
+    assert first.status_code == 200, first.text
+    writes_before = fake_listings.price_write_calls
+
+    # 用过期版本提交：必须冲突，且不写入任何记录
+    stale = save_prices(
+        admin,
+        listing_id,
+        1,
+        [{"sku_id": sku_ids[1], "price": "11.00"}],
+        "idem-stale",
+    )
+    assert stale.status_code == 409, stale.text
+    body = stale.json()
+    assert body["code"] == "REVISION_CONFLICT"
+    assert body["expected_revision"] == 1
+    assert body["current_revision"] == 2
+    assert body["retryable"] is False
+    assert fake_listings.price_write_calls == writes_before
+    assert {row.sku_id for row in fake_listings.price_rows.values()} == {sku_ids[0]}
+
+    stale_confirm = confirm_prices(admin, listing_id, 1, [sku_ids[0]], "idem-stale-confirm")
+    assert stale_confirm.status_code == 409
+    assert stale_confirm.json()["code"] == "REVISION_CONFLICT"
+
+
+def test_same_key_replay_does_not_confirm_twice(
+    admin: Admin, fake_listings: FakeListings
+) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    save_prices(admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save")
+
+    first = confirm_prices(admin, listing_id, 2, [sku_id], "idem-confirm-once")
+    assert first.status_code == 200, first.text
+    writes_before = fake_listings.price_write_calls
+    revision_after = first.json()["revision"]
+
+    # 同键同体重放：返回原结果，不重复确认，也不推进修订
+    replay = confirm_prices(admin, listing_id, 2, [sku_id], "idem-confirm-once")
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+    assert fake_listings.price_write_calls == writes_before
+    assert admin.get(f"{LISTINGS_PATH}/{listing_id}").json()["revision"] == revision_after
+
+    # 同键异体：幂等冲突
+    conflict = confirm_prices(
+        admin, listing_id, 2, [sku_id, _sku_ids(listing)[1]], "idem-confirm-once"
+    )
+    assert conflict.status_code == 409
+    assert conflict.json()["code"] == "IDEMPOTENCY_CONFLICT"
+
+
+def test_same_key_replay_does_not_save_twice(
+    admin: Admin, fake_listings: FakeListings
+) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    first = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save-once"
+    )
+    assert first.status_code == 200, first.text
+    writes_before = fake_listings.price_write_calls
+
+    replay = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save-once"
+    )
+    assert replay.status_code == 200, replay.text
+    assert replay.json() == first.json()
+    assert fake_listings.price_write_calls == writes_before
+
+
+def test_supply_change_never_silently_changes_price(
+    admin: Admin,
+    fake_listings: FakeListings,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """供货修订不得静默改价：金额与确认决定原样保留。"""
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    save_prices(admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save")
+    confirmed = confirm_prices(admin, listing_id, 2, [sku_id], "idem-confirm")
+    assert confirmed.status_code == 200, confirmed.text
+    before = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    writes_before = fake_listings.price_write_calls
+
+    fake_supplier_links = FakeSupplierLinks()
+    monkeypatch.setattr(main, "supplier_links", fake_supplier_links)
+
+    # 追加一条人民币采购价修订（与刊登售价无关的供货变更）
+    offer = admin.post(
+        "/api/v1/supplier-skus/ssk-0001/offer-revisions",
+        {
+            "price": "88.00",
+            "currency": "CNY",
+            "stock": 10,
+            "expected_revision": 1,
+        },
+        "idem-offer",
+    )
+    assert offer.status_code == 201, offer.text
+    assert fake_supplier_links.revisions == 1
+
+    after = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    assert after["price_summary"] == before["price_summary"]
+    assert after["revision"] == before["revision"]
+    entry = next(
+        item
+        for item in after["price_summary"]["variants"]
+        if item["sku_id"] == sku_id
+    )
+    assert entry["price"] == "19.99"
+    assert entry["price_confirmed"] is True
+    assert entry["confirmed_by"] == ADMIN_USERNAME
+    assert fake_listings.price_write_calls == writes_before
+
+
+def test_price_responses_contain_no_forbidden_keys(admin: Admin) -> None:
+    listing = _backpack_listing(admin)
+    listing_id = listing["listing_id"]
+    sku_id = _sku_ids(listing)[0]
+
+    saved = save_prices(
+        admin, listing_id, 1, [{"sku_id": sku_id, "price": "19.99"}], "idem-save"
+    ).json()
+    confirmed = confirm_prices(
+        admin, listing_id, 2, [sku_id], "idem-confirm"
+    ).json()
+    detail = admin.get(f"{LISTINGS_PATH}/{listing_id}").json()
+    listed = admin.get(f"{PRODUCTS_PATH}/{detail['product_id']}/listings").json()
+
+    found = (
+        collect_keys(saved)
+        | collect_keys(confirmed)
+        | collect_keys(detail)
+        | collect_keys(listed)
+    )
+    assert found & FORBIDDEN_KEYS == set()
+
+
+def test_unknown_listing_price_write_returns_not_found(admin: Admin) -> None:
+    response = save_prices(
+        admin, "lst-missing", 1, [{"sku_id": "sku-0001", "price": "1.00"}], "idem-404"
+    )
+    assert response.status_code == 404
+    assert response.json()["code"] == "LISTING_NOT_FOUND"
+
+    confirm = confirm_prices(admin, "lst-missing", 1, ["sku-0001"], "idem-404-confirm")
+    assert confirm.status_code == 404
+    assert confirm.json()["code"] == "LISTING_NOT_FOUND"

@@ -6,7 +6,9 @@
 - 变体是创建时的快照：按当时在册（ACTIVE）SKU 一一映射，不按选项笛卡尔积补建任何组合；
   无选项的单一规格对应空选项数组，不编造选项；
 - 快照创建后不再被改写；当前在册 SKU 集合与快照不一致时只提示核对，不自动补建或删除变体；
-- 草稿初始允许缺售价：价格保持缺失，不编造任何售价。
+- 草稿初始允许缺售价：价格保持缺失，不编造任何售价；
+- 售价（任务 27）只能由 admin 显式录入的美元金额写入：从不按采购价换算，也不随供货变更
+  自动改动；保存金额与确认决定是两个独立动作，金额一旦变更，原确认立即失效。
 """
 
 from __future__ import annotations
@@ -21,6 +23,7 @@ import uuid
 from contextlib import contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from decimal import Decimal, InvalidOperation
 from typing import Any, Iterable, Iterator
 
 from sqlalchemy import text
@@ -39,6 +42,11 @@ VALID_CHANNELS: tuple[str, ...] = (CHANNEL,)
 DEFAULT_LIMIT = 20
 MAX_LIMIT = 100
 MAX_HANDLE_SLUG_LENGTH = 40
+
+# 售价（任务 27）：首版只接受明确的人工美元金额，正数、至多两位小数。
+PRICE_CURRENCY = "USD"
+PRICE_REQUIRED_RULE = "PRICE_REQUIRED"
+PRICE_CENT = Decimal("0.01")
 
 SELECT_COLUMNS = (
     "listing_id, scope_id, product_id, handle, market, channel, status, price, "
@@ -70,6 +78,33 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS ix_listings_scope_product "
     "ON listings (scope_id, product_id, created_at, listing_id)",
+    # 变体美元售价与确认记录（任务 27）：与创建时的变体快照分表保存，
+    # 快照本身永不被改写；草稿允许空价，空价即未确认。
+    """
+    CREATE TABLE IF NOT EXISTS listing_variant_prices (
+        price_id TEXT PRIMARY KEY,
+        scope_id TEXT NOT NULL,
+        listing_id TEXT NOT NULL,
+        sku_id TEXT NOT NULL,
+        price TEXT,
+        currency TEXT NOT NULL DEFAULT 'USD'
+            CHECK (currency IN ('USD')),
+        confirmed_by TEXT,
+        confirmed_at TIMESTAMPTZ,
+        confirmed_revision INTEGER,
+        revision INTEGER NOT NULL DEFAULT 1,
+        created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+        UNIQUE (listing_id, sku_id)
+    )
+    """,
+    "CREATE INDEX IF NOT EXISTS ix_listing_variant_prices_scope_listing "
+    "ON listing_variant_prices (scope_id, listing_id, sku_id)",
+)
+
+PRICE_SELECT_COLUMNS = (
+    "listing_id, sku_id, price, currency, confirmed_by, confirmed_at, "
+    "confirmed_revision, revision, updated_at"
 )
 
 _SCHEMA_LOCK = threading.Lock()
@@ -134,6 +169,64 @@ def _iso_utc(value: datetime) -> str:
     if value.tzinfo is None:
         value = value.replace(tzinfo=timezone.utc)
     return value.astimezone(timezone.utc).isoformat()
+
+
+class ListingRevisionConflictError(RuntimeError):
+    """期望修订与当前修订不一致；本次写入未生效。"""
+
+    def __init__(self, current_revision: int) -> None:
+        super().__init__("listing revision conflict")
+        self.current_revision = int(current_revision)
+
+
+@dataclass(frozen=True)
+class VariantPriceRecord:
+    """一条变体的美元售价记录：金额与确认决定分列，便于区分保存与确认。"""
+
+    listing_id: str
+    sku_id: str
+    price: str | None
+    currency: str
+    confirmed_by: str | None
+    confirmed_at: datetime | None
+    confirmed_revision: int | None
+    revision: int
+    updated_at: datetime
+
+    def to_payload(self) -> dict[str, Any]:
+        return {
+            "listing_id": self.listing_id,
+            "sku_id": self.sku_id,
+            "price": self.price,
+            "currency": self.currency,
+            "confirmed_by": self.confirmed_by,
+            "confirmed_at": _iso_utc(self.confirmed_at) if self.confirmed_at else None,
+            "confirmed_revision": self.confirmed_revision,
+            "revision": self.revision,
+            "updated_at": _iso_utc(self.updated_at),
+        }
+
+
+@dataclass(frozen=True)
+class VariantPriceWriteResult:
+    """一次售价写入的结果：写入后的刊登与全部变体售价记录。"""
+
+    listing: ListingRecord
+    prices: tuple[VariantPriceRecord, ...]
+
+
+def _row_to_price(row: Any) -> VariantPriceRecord:
+    return VariantPriceRecord(
+        listing_id=row[0],
+        sku_id=row[1],
+        price=row[2],
+        currency=str(row[3]),
+        confirmed_by=row[4],
+        confirmed_at=row[5],
+        confirmed_revision=None if row[6] is None else int(row[6]),
+        revision=int(row[7]),
+        updated_at=row[8],
+    )
 
 
 def _normalize_variant(raw: Any) -> dict[str, Any]:
@@ -302,7 +395,12 @@ def _connection(*, write: bool) -> Iterator[Any]:
         else:
             with engine.connect() as connection:
                 yield connection
-    except (ListingStoreError, InvalidCursorError, ListingAlreadyExistsError):
+    except (
+        ListingStoreError,
+        InvalidCursorError,
+        ListingAlreadyExistsError,
+        ListingRevisionConflictError,
+    ):
         raise
     except Exception as exc:  # noqa: BLE001 - 统一转换为存储不可用
         raise ListingStoreError("listing storage unavailable") from exc
@@ -460,3 +558,118 @@ def list_listings(
     page = records[: int(limit)]
     next_cursor = encode_cursor(page[-1]) if has_more and page else None
     return page, next_cursor
+
+
+# --- 变体美元售价（任务 27） -------------------------------------------
+
+
+def get_variant_prices(
+    scope_id: str, listing_id: str
+) -> tuple[VariantPriceRecord, ...]:
+    """读取一份刊登已保存的全部变体售价记录；没有记录时返回空元组。"""
+    candidate = (listing_id or "").strip()
+    if not candidate:
+        return ()
+    with _connection(write=False) as connection:
+        rows = connection.execute(
+            text(
+                f"SELECT {PRICE_SELECT_COLUMNS} FROM listing_variant_prices "
+                "WHERE scope_id = :scope_id AND listing_id = :listing_id "
+                "ORDER BY sku_id"
+            ),
+            {"scope_id": scope_id, "listing_id": candidate},
+        ).all()
+    return tuple(_row_to_price(row) for row in rows)
+
+
+def write_variant_prices(
+    scope_id: str,
+    listing_id: str,
+    *,
+    expected_revision: int,
+    states: dict[str, Any],
+) -> VariantPriceWriteResult:
+    """按期望修订写入所选变体的售价记录，并推进刊登修订号。
+
+    - 只写入 ``states`` 中列出的 SKU：未选变体的记录与确认决定原样保留；
+    - 期望修订与当前修订不一致时抛出 ListingRevisionConflictError，本次不写入任何记录；
+    - 刊登修订号随每次写入加 1，使任何针对旧版本的写入都变成冲突。
+    """
+    candidate = (listing_id or "").strip()
+    if not candidate or not states:
+        raise ListingStoreError("listing storage unavailable")
+    now = datetime.now(timezone.utc)
+    with _connection(write=True) as connection:
+        updated = connection.execute(
+            text(
+                "UPDATE listings SET revision = revision + 1, updated_at = :updated_at "
+                "WHERE listing_id = :listing_id AND scope_id = :scope_id "
+                "AND revision = :expected_revision "
+                f"RETURNING {SELECT_COLUMNS}"
+            ),
+            {
+                "listing_id": candidate,
+                "scope_id": scope_id,
+                "expected_revision": int(expected_revision),
+                "updated_at": now,
+            },
+        ).first()
+        if updated is None:
+            current = connection.execute(
+                text(
+                    "SELECT revision FROM listings "
+                    "WHERE listing_id = :listing_id AND scope_id = :scope_id"
+                ),
+                {"listing_id": candidate, "scope_id": scope_id},
+            ).first()
+            if current is None:
+                raise ListingStoreError("listing storage unavailable")
+            raise ListingRevisionConflictError(int(current[0]))
+
+        for sku_id in sorted(states):
+            state = states[sku_id]
+            connection.execute(
+                text(
+                    "INSERT INTO listing_variant_prices "
+                    "(price_id, scope_id, listing_id, sku_id, price, currency, "
+                    "confirmed_by, confirmed_at, confirmed_revision, revision, "
+                    "created_at, updated_at) "
+                    "VALUES (:price_id, :scope_id, :listing_id, :sku_id, :price, "
+                    ":currency, :confirmed_by, :confirmed_at, :confirmed_revision, "
+                    ":revision, :created_at, :updated_at) "
+                    "ON CONFLICT (listing_id, sku_id) DO UPDATE SET "
+                    "price = EXCLUDED.price, currency = EXCLUDED.currency, "
+                    "confirmed_by = EXCLUDED.confirmed_by, "
+                    "confirmed_at = EXCLUDED.confirmed_at, "
+                    "confirmed_revision = EXCLUDED.confirmed_revision, "
+                    "revision = EXCLUDED.revision, updated_at = EXCLUDED.updated_at"
+                ),
+                {
+                    "price_id": f"lvp-{uuid.uuid4().hex[:16]}",
+                    "scope_id": scope_id,
+                    "listing_id": candidate,
+                    "sku_id": str(sku_id),
+                    "price": getattr(state, "price", None),
+                    "currency": str(getattr(state, "currency", PRICE_CURRENCY)),
+                    "confirmed_by": getattr(state, "confirmed_by", None),
+                    "confirmed_at": getattr(state, "confirmed_at", None),
+                    "confirmed_revision": getattr(state, "confirmed_revision", None),
+                    "revision": int(getattr(state, "revision", 1) or 1),
+                    "created_at": now,
+                    "updated_at": now,
+                },
+            )
+
+        rows = connection.execute(
+            text(
+                f"SELECT {PRICE_SELECT_COLUMNS} FROM listing_variant_prices "
+                "WHERE scope_id = :scope_id AND listing_id = :listing_id "
+                "ORDER BY sku_id"
+            ),
+            {"scope_id": scope_id, "listing_id": candidate},
+        ).all()
+
+    listing = _row_to_record(updated)
+    return VariantPriceWriteResult(
+        listing=listing, prices=tuple(_row_to_price(row) for row in rows)
+    )
