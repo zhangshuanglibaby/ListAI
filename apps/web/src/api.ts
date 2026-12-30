@@ -2587,3 +2587,254 @@ export async function loadDemoSample(params: {
     params.csrfToken,
   )
 }
+
+// --- 再次导入的重复识别与增量更新（任务 13） ---------------------------
+
+export interface AttributeObservationInput {
+  supplier_product_no: string
+  spec_code?: string | null
+  options?: { name: string; value: string }[]
+  attribute_code: string
+  value: string
+  unit?: string | null
+  asset_id?: string | null
+  locator?: string | null
+}
+
+export interface ReimportSpec {
+  sheet: string
+  row: number
+  spec_code: string | null
+  options: { name: string; value: string }[]
+  options_key: string
+  price: string | null
+  stock: number | null
+  supplier_sku_id: string | null
+  action: 'same' | 'supply_change' | 'unmatched_new' | 'identity_conflict'
+  changes: { field: string; old: string | number | null; new: string | number | null }[]
+  old: { price: string | null; stock: number | null } | null
+  new: { price: string | null; stock: number | null }
+  reason: string | null
+}
+
+export interface ReimportMissingSpec {
+  supplier_sku_id: string
+  external_code: string | null
+  options: { name: string; value: string }[]
+  options_key: string
+  price: string | null
+  stock: number | null
+  reason: string
+  action: string
+  message: string
+}
+
+export interface ReimportAttributeConflict {
+  rule: string
+  reason: string
+  supplier_product_no: string
+  supplier_sku_id: string | null
+  attribute_code: string
+  incoming: { value: string; unit: string; asset_id?: string | null; locator?: string }
+  existing: {
+    observation_id: string | null
+    value: string | null
+    unit: string | null
+    asset_id: string | null
+    locator: string | null
+  } | null
+  status: string
+  requires_review: boolean
+  action: string
+  affected_attributes: string[]
+  message: string
+}
+
+export interface ReimportStyle {
+  supplier_product_no: string
+  product_name: string
+  product_id: string | null
+  supplier_product_id: string | null
+  classification: 'full' | 'incremental' | 'new'
+  identity_verified: boolean
+  staging: { rule: string; reason: string; row: number; sheet: string; message: string }[]
+  specs: ReimportSpec[]
+  spec_count: number
+  supply_change_count: number
+  new_spec_count: number
+  missing_existing_specs: ReimportMissingSpec[]
+  planned_observations: Record<string, unknown>[]
+  attribute_conflicts: ReimportAttributeConflict[]
+  coverage: { existing_specs: number; matched: number; missing: number; new: number }
+  regeneration: { triggered: boolean; reason: string }
+}
+
+export interface ReimportDiffPlan {
+  mode: string
+  rule: string
+  classification: string
+  counts: {
+    styles: number
+    full: number
+    incremental: number
+    new: number
+    specs: number
+    supply_changes: number
+    unmatched_new: number
+    missing_old_sku: number
+    staged: number
+    attribute_conflicts: number
+    missing_product_no: number
+    unmatched_assets: number
+  }
+  styles: ReimportStyle[]
+  missing_product_no: { sheet: string; row: number }[]
+  unmatched_assets: { original_filename: string; role: string }[]
+  note: string
+}
+
+export interface ReimportDiffResult {
+  preview_id: string
+  revision: number
+  scope_id: string
+  supplier_id: string
+  mode: string
+  materials_digest: string
+  diff: ReimportDiffPlan
+  note: string
+}
+
+export interface ReimportAppliedRevision {
+  supplier_product_no: string
+  supplier_sku_id: string
+  offer_revision_id: string
+  revision: number
+  changes: { field: string; old: string | number | null; new: string | number | null }[]
+}
+
+export interface ReimportAppliedObservation {
+  observation_id: string
+  supplier_product_no: string
+  supplier_sku_id: string | null
+  attribute_code: string
+  value: string
+  unit: string
+  status: string
+  conflicts_with: string | null
+}
+
+export interface ReimportResult {
+  batch_id: string | null
+  preview_id: string
+  revision: number
+  scope_id: string
+  supplier_id: string
+  mode: string
+  materials_digest: string
+  update_scope: string
+  classification: string
+  file_duplicate: boolean
+  duplicate_of_batch_id: string | null
+  applied: {
+    offer_revisions: ReimportAppliedRevision[]
+    observations: ReimportAppliedObservation[]
+  }
+  pending_review: ReimportAttributeConflict[]
+  hints: {
+    kind: string
+    supplier_product_no: string
+    supplier_sku_id: string
+    external_code: string | null
+    options: { name: string; value: string }[]
+    message: string
+  }[]
+  unmatched: {
+    supplier_product_no: string
+    row: number
+    sheet: string
+    spec_code: string | null
+    options: { name: string; value: string }[]
+    reason: string
+    message: string
+  }[]
+  failed: {
+    supplier_product_no: string
+    supplier_sku_id: string
+    reason: string
+    message: string
+  }[]
+  task_ids: string[]
+  regeneration: { triggered: boolean; reason: string }
+  counts: {
+    offer_revisions: number
+    observations: number
+    pending_review: number
+    hints: number
+    unmatched: number
+    failed: number
+    tasks: number
+  }
+  note: string
+}
+
+export type ReimportUpdateScope = 'none' | 'supply' | 'attributes' | 'all'
+
+export async function diffImport(params: {
+  previewId: string
+  expectedRevision: number
+  productNos: string[]
+  mapping?: Record<string, string | null>
+  attributeObservations?: AttributeObservationInput[]
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ReimportDiffResult>> {
+  const body: Record<string, unknown> = {
+    expected_revision: params.expectedRevision,
+    product_nos: params.productNos,
+  }
+  if (params.mapping) {
+    body.mapping = params.mapping
+  }
+  if (params.attributeObservations) {
+    body.attribute_observations = params.attributeObservations
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<ReimportDiffResult>(
+    `/api/v1/imports/${encodeURIComponent(params.previewId)}/diff`,
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function reimport(params: {
+  previewId: string
+  expectedRevision: number
+  productNos: string[]
+  updateScope: ReimportUpdateScope
+  mapping?: Record<string, string | null>
+  attributeObservations?: AttributeObservationInput[]
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ReimportResult>> {
+  const body: Record<string, unknown> = {
+    expected_revision: params.expectedRevision,
+    product_nos: params.productNos,
+    update_scope: params.updateScope,
+  }
+  if (params.mapping) {
+    body.mapping = params.mapping
+  }
+  if (params.attributeObservations) {
+    body.attribute_observations = params.attributeObservations
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<ReimportResult>(
+    `/api/v1/imports/${encodeURIComponent(params.previewId)}/reimport`,
+    body,
+    params.csrfToken,
+  )
+}
