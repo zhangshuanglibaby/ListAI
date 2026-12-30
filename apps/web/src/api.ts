@@ -2372,3 +2372,218 @@ export async function activateKnowledgeEmbeddingIndex(params: {
     params.csrfToken,
   )
 }
+
+// --- 五步商品导入：预检清单与确认导入（任务 12） -----------------------
+
+export type ImportGroupStatus = 'new' | 'suspected_duplicate' | 'changed'
+
+export interface ImportStagingItem {
+  rule: string
+  reason: string
+  row: number
+  sheet: string
+  message: string
+}
+
+export interface ImportSpecEntry {
+  sheet: string
+  row: number
+  spec_code: string | null
+  options: { name: string; value: string }[]
+  price: string | null
+  retail_price_usd: string | null
+  stock: number | null
+}
+
+export interface ImportGroupAsset {
+  asset_id: string
+  role: string
+  mime_type: string
+  original_filename: string
+}
+
+export interface ImportGroup {
+  supplier_product_no: string
+  product_name: string
+  status: ImportGroupStatus
+  identity_verified: boolean
+  staging: ImportStagingItem[]
+  specs: ImportSpecEntry[]
+  spec_count: number
+  changed_fields: string[]
+  new_spec_count: number
+  missing_combinations: { color: string; size: string }[]
+  assets: ImportGroupAsset[]
+  image_count: number
+  note_count: number
+  existing_product_id: string | null
+}
+
+export interface ImportPlan {
+  mode: string
+  rule: string
+  counts: {
+    groups: number
+    new: number
+    suspected_duplicate: number
+    changed: number
+    staged: number
+    missing_product_no: number
+    unmatched_assets: number
+    specs: number
+  }
+  groups: ImportGroup[]
+  missing_product_no: { sheet: string; row: number }[]
+  unmatched_assets: ImportGroupAsset[]
+  note: string
+}
+
+export interface ImportPreview {
+  preview_id: string
+  revision: number
+  supplier_id: string
+  asset_id: string
+  asset_ids: string[]
+  mode: string
+  header_fingerprint: string
+  context_digest: string
+  plan: ImportPlan | null
+}
+
+export interface ImportConfirmItem {
+  supplier_product_no: string
+  product_id: string
+  task_id: string
+  sku_count: number
+  asset_ids: string[]
+}
+
+export interface ImportConfirmFailure {
+  supplier_product_no: string
+  reason: string
+  message: string
+  residual: string[]
+}
+
+export interface ImportConfirmResult {
+  batch_id: string
+  preview_id: string
+  revision: number
+  scope_id: string
+  supplier_id: string
+  mode: string
+  task_ids: string[]
+  items: ImportConfirmItem[]
+  duplicates: { supplier_product_no: string; product_id: string | null; reason: string }[]
+  failed: ImportConfirmFailure[]
+  counts: { confirmed: number; duplicate: number; failed: number }
+  note: string
+}
+
+export async function previewImport(params: {
+  supplierId: string
+  assetIds: string[]
+  mapping?: Record<string, string | null>
+  mode?: 'incremental' | 'full'
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ImportPreview>> {
+  const body: Record<string, unknown> = {
+    supplier_id: params.supplierId,
+    asset_ids: params.assetIds,
+    mode: params.mode ?? 'incremental',
+  }
+  if (params.mapping) {
+    body.mapping = params.mapping
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<ImportPreview>('/api/v1/imports/preview', body, params.csrfToken)
+}
+
+export async function confirmImport(params: {
+  previewId: string
+  expectedRevision: number
+  productNos: string[]
+  mapping?: Record<string, string | null>
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ImportConfirmResult>> {
+  const body: Record<string, unknown> = {
+    preview_id: params.previewId,
+    expected_revision: params.expectedRevision,
+    product_nos: params.productNos,
+  }
+  if (params.mapping) {
+    body.mapping = params.mapping
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<ImportConfirmResult>(
+    `/api/v1/imports/${encodeURIComponent(params.previewId)}/confirm`,
+    body,
+    params.csrfToken,
+  )
+}
+
+// --- 演示样例入口（任务 12） -------------------------------------------
+
+export interface DemoSampleFile {
+  file_name: string
+  mime_type: string
+  role: string
+  size_bytes: number
+}
+
+export interface DemoScenario {
+  scenario: string
+  title: string
+  supplier_product_no: string
+  sku_count: number
+  expected_sku_options: { color: string; size: string }[]
+  notes: string
+  files: DemoSampleFile[]
+}
+
+export interface DemoSampleListing {
+  demo_id: string
+  scope_id: string
+  scenarios: DemoScenario[]
+}
+
+export interface DemoSampleLoaded {
+  demo_id: string
+  scope_id: string
+  supplier_id: string
+  scenario: string
+  summary: DemoScenario
+  assets: (DemoSampleFile & { asset_id: string; created: boolean })[]
+  note: string
+}
+
+export async function fetchDemoSamples(
+  demoId: string,
+): Promise<ApiResult<DemoSampleListing>> {
+  return getJson<DemoSampleListing>(
+    `/api/v1/demos/${encodeURIComponent(demoId)}/samples`,
+  )
+}
+
+export async function loadDemoSample(params: {
+  demoId: string
+  scenario: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<DemoSampleLoaded>> {
+  const body: Record<string, unknown> = { scenario: params.scenario }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<DemoSampleLoaded>(
+    `/api/v1/demos/${encodeURIComponent(params.demoId)}/samples`,
+    body,
+    params.csrfToken,
+  )
+}

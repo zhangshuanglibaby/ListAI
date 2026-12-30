@@ -674,3 +674,22 @@ def archive_sku(
         return None
     assert error is not None
     raise error
+
+
+def delete_sku(scope_id: str, sku_id: str) -> bool:
+    """物理删除一条 SKU 记录；只用于导入确认的逐款回滚。
+
+    只删除本次新建的规格，不归档、不改写历史；被引用的旧规格仍走归档流程。
+    """
+    candidate = (sku_id or "").strip()
+    if not candidate:
+        return False
+    with _connection(write=True) as connection:
+        row = connection.execute(
+            text(
+                "DELETE FROM skus WHERE sku_id = :sku_id AND scope_id = :scope_id "
+                "RETURNING sku_id"
+            ),
+            {"sku_id": candidate, "scope_id": scope_id},
+        ).first()
+    return row is not None

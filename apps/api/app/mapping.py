@@ -25,6 +25,8 @@ PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
 HEADER_ROW = 1
 MAX_SAMPLE_ROWS = 5
 MAX_COLUMNS = 512
+# 分组阶段读取全部数据行；超过上限时拒绝解析，不做静默截断。
+MAX_DATA_ROWS = 20000
 
 # 规则字典钉死：只有这些原始表头才会被自动映射。
 RULE_DICTIONARY: dict[str, str] = {
@@ -113,12 +115,14 @@ class Cell:
 
 @dataclass(frozen=True)
 class SheetData:
-    """一个工作表的表头与样例行；工作表名、行号与列号原样保留。"""
+    """一个工作表的表头、样例行与全部数据行；工作表名、行号与列号原样保留。"""
 
     name: str
     headers: tuple[str, ...]
     columns: tuple[int, ...]
     sample_rows: tuple[tuple[int, tuple[Cell, ...]], ...]
+    # 全部数据行（不含表头行）；预检分组按货号遍历这里，不只看样例行。
+    data_rows: tuple[tuple[int, tuple[Cell, ...]], ...] = ()
 
     def header_payload(self, decision: dict[int, dict[str, Any]]) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
@@ -140,6 +144,10 @@ class SheetData:
             {"row": row, "cells": [cell.to_payload() for cell in cells]}
             for row, cells in self.sample_rows
         ]
+
+    def all_rows(self) -> tuple[tuple[int, tuple[Cell, ...]], ...]:
+        """全部数据行；旧记录没有保存时退回样例行（向后兼容）。"""
+        return self.data_rows or self.sample_rows
 
 
 @dataclass(frozen=True)
@@ -348,6 +356,8 @@ def _parse_sheet(
             header_cells = cells
         elif row_number > HEADER_ROW:
             data_rows.append((row_number, cells))
+    if len(data_rows) > MAX_DATA_ROWS:
+        raise WorkbookError("数据行数超过上限")
 
     max_column = max(header_cells) if header_cells else 0
     columns = tuple(range(1, max_column + 1))
@@ -357,8 +367,7 @@ def _parse_sheet(
         headers_list.append("" if raw_value is None else str(raw_value))
     headers = tuple(headers_list)
 
-    samples: list[tuple[int, tuple[Cell, ...]]] = []
-    for row_number, cells in data_rows[:MAX_SAMPLE_ROWS]:
+    def build(row_number: int, cells: dict[int, Any]) -> tuple[int, tuple[Cell, ...]]:
         items: list[Cell] = []
         for column in columns:
             coordinate, raw_value = cells.get(column, ("", None))
@@ -369,13 +378,17 @@ def _parse_sheet(
                     raw_value=raw_value,
                 )
             )
-        samples.append((row_number, tuple(items)))
+        return row_number, tuple(items)
+
+    samples = [build(row_number, cells) for row_number, cells in data_rows[:MAX_SAMPLE_ROWS]]
+    every_row = [build(row_number, cells) for row_number, cells in data_rows]
 
     return SheetData(
         name=name,
         headers=headers,
         columns=columns,
         sample_rows=tuple(samples),
+        data_rows=tuple(every_row),
     )
 
 
@@ -393,7 +406,9 @@ def parse_workbook(data: bytes) -> Workbook:
         for name, target in _sheet_targets(archive):
             if not target:
                 sheets.append(
-                    SheetData(name=name, headers=(), columns=(), sample_rows=())
+                    SheetData(
+                        name=name, headers=(), columns=(), sample_rows=(), data_rows=()
+                    )
                 )
                 continue
             try:

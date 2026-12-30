@@ -1139,3 +1139,33 @@ def cancel_task(scope_id: str, task_id: str) -> TaskRecord | None:
             {"node": "cancel", "status": CANCELLED_STATUS},
         )
     return record
+
+
+def delete_task(scope_id: str, task_id: str) -> bool:
+    """物理删除一条任务及其事件；只用于导入确认的逐款回滚。
+
+    任务尚未被 Worker 领取时才可以删除；已领取或已终态的任务不可删除，
+    此时导入确认按失败上报，由人工复核。
+    """
+    candidate = (task_id or "").strip()
+    if not candidate:
+        return False
+    with _connection(write=True) as connection:
+        row = connection.execute(
+            text(
+                "DELETE FROM tasks WHERE task_id = :task_id AND scope_id = :scope_id "
+                "AND status = :status RETURNING task_id"
+            ),
+            {"task_id": candidate, "scope_id": scope_id, "status": PENDING_STATUS},
+        ).first()
+        if row is None:
+            return False
+        connection.execute(
+            text("DELETE FROM task_events WHERE task_id = :task_id"),
+            {"task_id": candidate},
+        )
+        connection.execute(
+            text("DELETE FROM task_diagnostics WHERE task_id = :task_id"),
+            {"task_id": candidate},
+        )
+    return True

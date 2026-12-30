@@ -804,6 +804,21 @@ class DatabaseAssetBackend:
                 },
             )
 
+    def set_persisted(self, scope_id: str, asset_id: str) -> None:
+        """暂存转持久：状态改为 persisted，并清除暂存过期时间。"""
+        with _connection(write=True) as connection:
+            connection.execute(
+                text(
+                    "UPDATE assets SET status = :status, expires_at = NULL "
+                    "WHERE asset_id = :asset_id AND scope_id = :scope_id"
+                ),
+                {
+                    "status": PERSISTED_STATUS,
+                    "asset_id": asset_id,
+                    "scope_id": scope_id,
+                },
+            )
+
     def list_cleanup_candidates(self, scope_id: str) -> list[AssetRecord]:
         """该范围内可清理的暂存文件：未引用、已暂存且不是共享的 test_set。"""
         with _connection(write=False) as connection:
@@ -1038,3 +1053,24 @@ def purge_expired(limit: int = CLEANUP_BATCH_LIMIT) -> dict[str, int]:
         "assets": removed,
         "assets_cleanup_pending": len(candidates) - removed,
     }
+
+
+def promote_asset(scope_id: str, asset_id: str) -> bool:
+    """把一份暂存资料转为持久资料；只改状态与过期时间，不改动文件内容。
+
+    确认导入后资料由暂存转持久：持久资料不再参与过期清理。
+    """
+    candidate = (asset_id or "").strip()
+    if not candidate:
+        return False
+    backend = _backend()
+    record = backend.get(scope_id, candidate)
+    if record is None:
+        return False
+    if record.status == PERSISTED_STATUS:
+        return True
+    setter = getattr(backend, "set_persisted", None)
+    if setter is None:
+        return False
+    setter(scope_id, candidate)
+    return True
