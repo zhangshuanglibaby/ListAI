@@ -127,6 +127,7 @@ from . import (
     image_quality,
     imports,
     knowledge,
+    listing_prices,
     listings,
     mapping,
     mapping_suggestions,
@@ -2182,6 +2183,17 @@ def list_listings_endpoint(
         body["variants_outdated"] = not listings.snapshot_matches(
             [dict(variant) for variant in record.variants], current
         )
+        try:
+            price_rows = listings.get_variant_prices(
+                record.scope_id, record.listing_id
+            )
+        except listings.ListingStoreError:
+            LOGGER.error("listing listing failed: listing storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 列表直接指出整款缺价的具体 SKU；缺价时整款不得放行。
+        body["price_summary"] = listing_prices.summarize(
+            record.variants, price_rows
+        )
         items.append(body)
 
     return _json({"items": items, "next_cursor": next_cursor}, 200)
@@ -2223,7 +2235,48 @@ def read_listing_endpoint(
     body["variant_check_required"] = not listings.snapshot_matches(
         [dict(variant) for variant in record.variants], current
     )
+    try:
+        price_rows = listings.get_variant_prices(record.scope_id, record.listing_id)
+    except listings.ListingStoreError:
+        LOGGER.error("listing lookup failed: listing storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    # 逐条列出金额与确认情况，并指出缺价的具体 SKU。
+    body["price_summary"] = listing_prices.summarize(record.variants, price_rows)
     return _json(body, 200)
+
+
+# --- 变体美元售价（任务 27） -------------------------------------------
+
+
+def _session_username(token_digest: str) -> str:
+    """取当前会话的操作人；用于记录售价确认人，取不到时返回空串。"""
+    try:
+        record = load_session(token_digest)
+    except SessionStoreError:
+        LOGGER.error("price confirmation failed: session storage unavailable")
+        return ""
+    if record is None:
+        return ""
+    return str(record.username)
+
+
+def _register_listing_price_routes() -> None:
+    """注册变体售价路由；必须在幂等与指纹助手定义之后调用。"""
+    app.include_router(
+        listing_prices.build_router(
+            listing_prices.PriceRouterDeps(
+                authenticate=_authenticate,
+                authorize_write=_authorize_write,
+                json_response=_json,
+                task_replay=_task_replay,
+                task_finish=_task_finish,
+                fingerprint=_fingerprint,
+                session_username=_session_username,
+                listings_module=lambda: listings,
+                idempotency_header=IDEMPOTENCY_HEADER_NAME,
+            )
+        )
+    )
 
 
 # --- 本地资料暂存与受控预览（任务 09） ---------------------------------
@@ -2606,6 +2659,10 @@ def _task_finish(
     if stored.fingerprint != fingerprint:
         return _json(_idempotency_conflict_body(), 409)
     return _json(stored.body, stored.status_code)
+
+
+# 幂等与指纹助手已就绪，注册变体售价路由（任务 27）。
+_register_listing_price_routes()
 
 
 @app.post(PRODUCTS_PATH + "/{product_id}/tasks")
