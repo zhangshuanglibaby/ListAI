@@ -136,6 +136,7 @@ from . import (
     model_modes,
     product_images,
     products,
+    reimport_diff,
     retrieval,
     skus,
     supplier_links,
@@ -1236,6 +1237,7 @@ def reset_demo_endpoint(
         # 资料计数只读，不执行任何清理；存储不可用时不影响其他数据。
         impact.update(_assets_impact(demo.scope_id, execute=False))
         impact["import_batches"] = 0
+        impact["reimport_ledgers"] = 0
         body = {"status": "preview", "scope_id": demo.scope_id, "impact": impact}
         return _finish_idempotent(namespace, idem_key, fingerprint, 200, body)
 
@@ -1263,6 +1265,13 @@ def reset_demo_endpoint(
     except import_confirm.ConfirmStoreError:
         LOGGER.error("reset: import batch storage unavailable (scope=%s)", demo.scope_id)
         impact["import_batches"] = 0
+
+    # 再次导入的台账与属性观测同样限定在该演示实例范围内。
+    try:
+        impact["reimport_ledgers"] = reimport_diff.delete_scope_data(demo.scope_id)
+    except reimport_diff.ReimportStoreError:
+        LOGGER.error("reset: reimport storage unavailable (scope=%s)", demo.scope_id)
+        impact["reimport_ledgers"] = 0
 
     # 只清理该范围内未被引用的暂存文件；共享内容与其他范围不受影响。
     impact.update(_assets_impact(demo.scope_id, execute=True))
@@ -2844,6 +2853,43 @@ def _register_import_confirm_routes() -> None:
 
 
 _register_import_confirm_routes()
+
+
+def _register_reimport_diff_routes() -> None:
+    """注册再次导入的差异核对与更新路由；必须在幂等与指纹助手定义之后调用。"""
+
+    def _modules() -> dict[str, Any]:
+        return {
+            "imports": imports,
+            "mapping": mapping,
+            "suppliers": suppliers,
+            "products": products,
+            "skus": skus,
+            "supplier_links": supplier_links,
+            "product_images": product_images,
+            "assets": assets,
+            "tasks": tasks,
+            "image_quality": image_quality,
+        }
+
+    app.include_router(
+        reimport_diff.build_router(
+            import_confirm.ConfirmRouterDeps(
+                authenticate=_authenticate,
+                authorize_write=_authorize_write,
+                json_response=_json,
+                task_replay=_task_replay,
+                task_finish=_task_finish,
+                fingerprint=_fingerprint,
+                idempotency_header=IDEMPOTENCY_HEADER_NAME,
+                task_scope=_task_scope,
+                modules=_modules,
+            )
+        )
+    )
+
+
+_register_reimport_diff_routes()
 
 
 @app.post(PRODUCTS_PATH + "/{product_id}/tasks")
