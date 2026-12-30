@@ -123,8 +123,10 @@ from . import (
     assets,
     attributes,
     cited_answers,
+    demo_samples,
     extractions,
     image_quality,
+    import_confirm,
     imports,
     knowledge,
     listing_prices,
@@ -1010,6 +1012,140 @@ def read_scopes(request: Request) -> Response:
     )
 
 
+DEMO_SAMPLE_NAMESPACE = "demos:sample"
+DEMO_SAMPLE_PATH = "/api/v1/demos/{demo_id}/samples"
+
+
+class DemoSampleRequest(BaseModel):
+    """载入演示样例的请求体；scenario 只能是 A 或 B。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scenario: str
+    scope_id: str | None = None
+
+
+@app.get(DEMO_SAMPLE_PATH)
+def list_demo_samples_endpoint(demo_id: str, request: Request) -> Response:
+    """列出该演示实例可用的本地样例场景；普通范围与未知实例都返回 404。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    try:
+        demo = workspace.get_demo(demo_id)
+    except workspace.WorkspaceStoreError:
+        LOGGER.error("demo sample listing failed: workspace storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if demo is None:
+        return _json(DEMO_NOT_FOUND_ERROR, 404)
+
+    return _json(
+        {
+            "demo_id": demo.demo_id,
+            "scope_id": demo.scope_id,
+            "scenarios": [
+                demo_samples.scenario_summary(item)
+                for item in demo_samples.VALID_SCENARIOS
+            ],
+        },
+        200,
+    )
+
+
+@app.post(DEMO_SAMPLE_PATH)
+def create_demo_sample_endpoint(
+    demo_id: str, payload: DemoSampleRequest, request: Request
+) -> Response:
+    """把 A 或 B 场景的本地样例载入所选演示实例范围。
+
+    只写入该演示实例自己的范围：暂存资料与演示供应商都限定在实例范围内，
+    普通导入与评测运行不受影响。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    namespace = f"{DEMO_SAMPLE_NAMESPACE}:{demo_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _replay_idempotent(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    # 普通范围不是演示实例：一律拒绝，且不查询也不写入任何资料。
+    if demo_id.strip() == NORMAL_SCOPE_ID or (
+        (payload.scope_id or "").strip() == NORMAL_SCOPE_ID
+    ):
+        LOGGER.warning("demo sample rejected: normal scope is not a demo instance")
+        return _json(SCOPE_FORBIDDEN_ERROR, 403)
+
+    try:
+        demo = workspace.get_demo(demo_id)
+    except workspace.WorkspaceStoreError:
+        LOGGER.error("demo sample load failed: workspace storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if demo is None:
+        return _json(DEMO_NOT_FOUND_ERROR, 404)
+    if payload.scope_id is not None and payload.scope_id != demo.scope_id:
+        LOGGER.warning("demo sample rejected: scope does not belong to the instance")
+        return _json(SCOPE_FORBIDDEN_ERROR, 403)
+
+    scenario = (payload.scenario or "").strip().upper()
+    files = demo_samples.scenario_files(scenario)
+    if not files:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    try:
+        supplier = suppliers.create_supplier(
+            demo.scope_id, demo_samples.SAMPLE_SUPPLIER_NAME
+        )
+    except suppliers.SupplierStoreError:
+        LOGGER.error("demo sample load failed: supplier storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    staged: list[dict[str, Any]] = []
+    for item in files:
+        try:
+            record, created = assets.stage_asset(
+                demo.scope_id,
+                assets.PURPOSE_IMPORT_SOURCE,
+                item.file_name,
+                item.mime_type,
+                item.data,
+            )
+        except assets.AssetStoreError:
+            LOGGER.error("demo sample load failed: asset storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        entry = dict(item.to_payload())
+        entry["asset_id"] = record.asset_id
+        entry["created"] = bool(created)
+        staged.append(entry)
+
+    body: dict[str, Any] = {
+        "demo_id": demo.demo_id,
+        "scope_id": demo.scope_id,
+        "supplier_id": supplier.supplier_id,
+        "scenario": scenario,
+        "summary": demo_samples.scenario_summary(scenario),
+        "assets": staged,
+        "note": "样例只是导入任务的输入；载入不代表任何商品已创建或已审批。",
+    }
+    LOGGER.info(
+        "demo sample loaded (scope=%s, scenario=%s, assets=%d)",
+        demo.scope_id,
+        scenario,
+        len(staged),
+    )
+    return _finish_idempotent(namespace, idem_key, fingerprint, 201, body)
+
+
 @app.post("/api/v1/demos")
 def create_demo_endpoint(payload: DemoCreateRequest, request: Request) -> Response:
     """创建带独立范围标识的演示实例与本地样例清单。"""
@@ -1099,6 +1235,7 @@ def reset_demo_endpoint(
             return _json(SERVICE_UNAVAILABLE_ERROR, 503)
         # 资料计数只读，不执行任何清理；存储不可用时不影响其他数据。
         impact.update(_assets_impact(demo.scope_id, execute=False))
+        impact["import_batches"] = 0
         body = {"status": "preview", "scope_id": demo.scope_id, "impact": impact}
         return _finish_idempotent(namespace, idem_key, fingerprint, 200, body)
 
@@ -1119,6 +1256,13 @@ def reset_demo_endpoint(
     except workspace.WorkspaceStoreError:
         LOGGER.error("reset failed: workspace storage unavailable")
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    # 导入批次与明细同样限定在该演示实例范围内；存储不可用不影响其他清理。
+    try:
+        impact["import_batches"] = import_confirm.delete_scope_data(demo.scope_id)
+    except import_confirm.ConfirmStoreError:
+        LOGGER.error("reset: import batch storage unavailable (scope=%s)", demo.scope_id)
+        impact["import_batches"] = 0
 
     # 只清理该范围内未被引用的暂存文件；共享内容与其他范围不受影响。
     impact.update(_assets_impact(demo.scope_id, execute=True))
@@ -2665,6 +2809,43 @@ def _task_finish(
 _register_listing_price_routes()
 
 
+def _register_import_confirm_routes() -> None:
+    """注册确认导入路由；必须在幂等与指纹助手定义之后调用。"""
+
+    def _modules() -> dict[str, Any]:
+        return {
+            "imports": imports,
+            "mapping": mapping,
+            "suppliers": suppliers,
+            "products": products,
+            "skus": skus,
+            "supplier_links": supplier_links,
+            "product_images": product_images,
+            "assets": assets,
+            "tasks": tasks,
+            "image_quality": image_quality,
+        }
+
+    app.include_router(
+        import_confirm.build_router(
+            import_confirm.ConfirmRouterDeps(
+                authenticate=_authenticate,
+                authorize_write=_authorize_write,
+                json_response=_json,
+                task_replay=_task_replay,
+                task_finish=_task_finish,
+                fingerprint=_fingerprint,
+                idempotency_header=IDEMPOTENCY_HEADER_NAME,
+                task_scope=_task_scope,
+                modules=_modules,
+            )
+        )
+    )
+
+
+_register_import_confirm_routes()
+
+
 @app.post(PRODUCTS_PATH + "/{product_id}/tasks")
 def create_product_task_endpoint(
     product_id: str,
@@ -3171,13 +3352,16 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
         return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
 
     supplier_id = (payload.supplier_id or "").strip()
-    asset_ids = [
-        item.strip() for item in (payload.asset_ids or []) if isinstance(item, str)
-    ]
+    asset_ids: list[str] = []
+    for item in payload.asset_ids or []:
+        if not isinstance(item, str):
+            return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+        candidate = item.strip()
+        if candidate and candidate not in asset_ids:
+            asset_ids.append(candidate)
     mode = (payload.mode or "").strip()
-    if not supplier_id or len(asset_ids) != 1 or mode not in VALID_IMPORT_MODES:
+    if not supplier_id or not asset_ids or mode not in VALID_IMPORT_MODES:
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
-    asset_id = asset_ids[0]
 
     scope_value = _task_scope(payload.scope_id)
     namespace = f"{PREVIEW_NAMESPACE}:{scope_value}:{supplier_id}"
@@ -3197,19 +3381,72 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
             {"code": SUPPLIER_NOT_FOUND_CODE, "message": "指定的供应商不存在"}, 404
         )
 
-    try:
-        asset = assets.get_asset(scope_value, asset_id)
-    except assets.AssetStoreError:
-        LOGGER.error("asset lookup failed: asset storage unavailable")
-        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
-    if asset is None:
-        return _json({"code": ASSET_NOT_FOUND_CODE, "message": "指定的资料不存在"}, 404)
-    data = assets.read_asset_content(asset)
-    if data is None:
-        return _json({"code": ASSET_NOT_FOUND_CODE, "message": "指定的资料不存在"}, 404)
+    # 按 mime 分派职责：恰好一份 XLSX 出报价行与表头，其余为图片或文本。
+    # 传单份 XLSX 时行为与任务 11、15 完全一致（向后兼容）。
+    asset_items: list[dict[str, Any]] = []
+    quote_asset_id = ""
+    quote_bytes: bytes | None = None
+    for asset_id in asset_ids:
+        try:
+            asset = assets.get_asset(scope_value, asset_id)
+        except assets.AssetStoreError:
+            LOGGER.error("asset lookup failed: asset storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        if asset is None:
+            return _json(
+                {"code": ASSET_NOT_FOUND_CODE, "message": "指定的资料不存在"}, 404
+            )
+        mime_type = str(getattr(asset, "mime_type", "") or "")
+        role = import_confirm.asset_role(mime_type)
+        if role == import_confirm.ROLE_NOTES and not mime_type:
+            # 资料登记缺少 mime 时按内容判定：能按 XLSX 解析的才算报价表，
+            # 否则仍按说明处理，不做任何猜测。
+            try:
+                mapping.parse_workbook(assets.read_asset_content(asset) or b"")
+            except mapping.WorkbookError:
+                pass
+            else:
+                role = import_confirm.ROLE_QUOTE
+                mime_type = import_confirm.XLSX_MIME
+        if role == import_confirm.ROLE_QUOTE and quote_asset_id:
+            return _json(
+                {
+                    "code": "MULTIPLE_WORKBOOKS",
+                    "message": "一次预检只能包含一份报价表",
+                },
+                422,
+            )
+        data = assets.read_asset_content(asset)
+        if data is None:
+            return _json(
+                {"code": ASSET_NOT_FOUND_CODE, "message": "指定的资料不存在"}, 404
+            )
+        if role == import_confirm.ROLE_QUOTE:
+            quote_asset_id = asset_id
+            quote_bytes = data
+        asset_items.append(
+            {
+                "asset_id": asset.asset_id,
+                "role": role,
+                "mime_type": mime_type,
+                "original_filename": str(
+                    getattr(asset, "original_filename", "") or ""
+                ),
+                "digest": str(getattr(asset, "digest", "") or ""),
+            }
+        )
+    if not quote_asset_id or quote_bytes is None:
+        return _json(
+            {
+                "code": mapping.INVALID_WORKBOOK_CODE,
+                "message": "本次资料中缺少报价表（XLSX）",
+            },
+            422,
+        )
+    asset_id = quote_asset_id
 
     try:
-        workbook = mapping.parse_workbook(data)
+        workbook = mapping.parse_workbook(quote_bytes)
     except mapping.WorkbookError as exc:
         return _json({"code": mapping.INVALID_WORKBOOK_CODE, "message": str(exc)}, 422)
 
@@ -3269,6 +3506,16 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
         for column in columns
     ]
 
+    # 上下文摘要：文件、映射与上下文任一变化都会使旧预检失效。
+    digest = import_confirm.context_digest(
+        scope_value,
+        supplier_id,
+        mode,
+        asset_items,
+        header_fingerprint,
+        stored_columns,
+    )
+
     try:
         preview = imports.create_preview(
             scope_value,
@@ -3277,10 +3524,28 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
             mode,
             header_fingerprint,
             stored_columns,
+            asset_ids,
+            digest,
         )
     except imports.ImportStoreError:
         LOGGER.error("preview write failed: import storage unavailable")
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    # 预检清单：按货号分组报价行、图片与说明；只读，不创建任何商品。
+    try:
+        plan = import_confirm.build_preview_plan(
+            supplier_links,
+            products,
+            scope_value,
+            supplier_id,
+            workbook,
+            {key: decision["target_field"] for key, decision in decisions.items()},
+            [item for item in asset_items if item["role"] != import_confirm.ROLE_QUOTE],
+            mode,
+        )
+    except Exception:  # noqa: BLE001 - 清单只读；存储不可用不影响映射阶段结果
+        LOGGER.error("preview plan unavailable: supplier link storage unavailable")
+        plan = None
 
     sheets_payload: list[dict[str, Any]] = []
     for index, sheet in enumerate(workbook.sheets):
@@ -3303,12 +3568,15 @@ def preview_import_endpoint(payload: ImportPreviewRequest, request: Request) -> 
         "revision": int(preview.revision),
         "supplier_id": supplier_id,
         "asset_id": asset_id,
+        "asset_ids": list(asset_ids),
         "mode": mode,
         "header_fingerprint": header_fingerprint,
+        "context_digest": digest,
         "sheets": sheets_payload,
         "pending_items": mapping.pending_items(columns, decisions),
         "mapping_suggestions": mapping.mapping_suggestions(columns, decisions),
         "template": _template_object(reusable, comparable, columns),
+        "plan": plan,
     }
     LOGGER.info(
         "import preview created (scope=%s, supplier=%s, template_applied=%s)",

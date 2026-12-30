@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
 import AssistantPanel from './AssistantPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
+import ImportConfirmPanel from './ImportConfirmPanel.vue'
 import ProductImagePanel from './ProductImagePanel.vue'
 import AttributeDraftPanel from './AttributeDraftPanel.vue'
 import ListingPanel from './ListingPanel.vue'
@@ -1972,6 +1973,11 @@ onMounted(() => {
             />
 
             <ImportMappingPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+            />
+
+            <ImportConfirmPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
             />

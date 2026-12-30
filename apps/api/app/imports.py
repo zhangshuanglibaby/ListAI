@@ -35,7 +35,7 @@ SELECT_TEMPLATE_COLUMNS = (
 )
 SELECT_PREVIEW_COLUMNS = (
     "preview_id, scope_id, supplier_id, asset_id, mode, header_fingerprint, "
-    "revision, columns_json, created_at"
+    "revision, columns_json, created_at, asset_ids_json, context_digest"
 )
 
 SCHEMA_STATEMENTS: tuple[str, ...] = (
@@ -69,6 +69,12 @@ SCHEMA_STATEMENTS: tuple[str, ...] = (
     """,
     "CREATE INDEX IF NOT EXISTS ix_mapping_templates_lookup "
     "ON mapping_templates (scope_id, supplier_id, header_fingerprint, version)",
+    # 预检记录扩展（任务 12）：本次纳入的全部资料与上下文摘要。
+    # 使用 ADD COLUMN IF NOT EXISTS，迁移未执行时按需补齐。
+    "ALTER TABLE import_previews ADD COLUMN IF NOT EXISTS asset_ids_json "
+    "TEXT NOT NULL DEFAULT '[]'",
+    "ALTER TABLE import_previews ADD COLUMN IF NOT EXISTS context_digest "
+    "TEXT NOT NULL DEFAULT ''",
 )
 
 _SCHEMA_LOCK = threading.Lock()
@@ -85,7 +91,11 @@ class InvalidCursorError(ValueError):
 
 @dataclass(frozen=True)
 class PreviewRecord:
-    """一次预览：只保存表头结构与指纹，不保存任何商品。"""
+    """一次预览：只保存表头结构与指纹，不保存任何商品。
+
+    ``asset_id`` 是本次纳入的报价表；``asset_ids`` 是本次纳入的全部资料
+    （报价表、图片与说明），旧记录只有 ``asset_id`` 时按单份资料处理。
+    """
 
     preview_id: str
     scope_id: str
@@ -96,6 +106,13 @@ class PreviewRecord:
     revision: int
     columns: tuple[dict[str, Any], ...]
     created_at: datetime
+    asset_ids: tuple[str, ...] = ()
+    context_digest: str = ""
+
+    @property
+    def all_asset_ids(self) -> tuple[str, ...]:
+        """本次预检纳入的全部资料；旧记录退回单份报价表。"""
+        return tuple(self.asset_ids) or ((self.asset_id,) if self.asset_id else ())
 
 
 @dataclass(frozen=True)
@@ -214,6 +231,16 @@ def _template_from_row(row: Any) -> TemplateRecord:
 
 
 def _preview_from_row(row: Any) -> PreviewRecord:
+    asset_ids: tuple[str, ...] = ()
+    context_digest = ""
+    if len(row) > 9:
+        try:
+            parsed = json.loads(row[9] or "[]")
+        except (TypeError, ValueError):
+            parsed = []
+        if isinstance(parsed, list):
+            asset_ids = tuple(str(item) for item in parsed if isinstance(item, str))
+        context_digest = str(row[10] or "")
     return PreviewRecord(
         preview_id=row[0],
         scope_id=row[1],
@@ -224,6 +251,8 @@ def _preview_from_row(row: Any) -> PreviewRecord:
         revision=int(row[6]),
         columns=tuple(json.loads(row[7])),
         created_at=row[8],
+        asset_ids=asset_ids,
+        context_digest=context_digest,
     )
 
 
@@ -247,9 +276,11 @@ class DatabaseImportBackend:
             connection.execute(
                 text(
                     "INSERT INTO import_previews (preview_id, scope_id, supplier_id, "
-                    "asset_id, mode, header_fingerprint, revision, columns_json, created_at) "
+                    "asset_id, mode, header_fingerprint, revision, columns_json, "
+                    "created_at, asset_ids_json, context_digest) "
                     "VALUES (:preview_id, :scope_id, :supplier_id, :asset_id, :mode, "
-                    ":header_fingerprint, :revision, :columns_json, :created_at)"
+                    ":header_fingerprint, :revision, :columns_json, :created_at, "
+                    ":asset_ids_json, :context_digest)"
                 ),
                 {
                     "preview_id": record.preview_id,
@@ -261,6 +292,10 @@ class DatabaseImportBackend:
                     "revision": int(record.revision),
                     "columns_json": json.dumps(list(record.columns), ensure_ascii=False),
                     "created_at": record.created_at,
+                    "asset_ids_json": json.dumps(
+                        list(record.asset_ids), ensure_ascii=False
+                    ),
+                    "context_digest": record.context_digest,
                 },
             )
         return record
@@ -451,8 +486,13 @@ def create_preview(
     mode: str,
     header_fingerprint: str,
     columns: list[dict[str, Any]],
+    asset_ids: list[str] | None = None,
+    context_digest: str = "",
 ) -> PreviewRecord:
-    """登记一次预览；不写入任何商品、SKU 或批次。"""
+    """登记一次预览；不写入任何商品、SKU 或批次。
+
+    ``asset_ids`` 省略时按单份报价表处理（向后兼容任务 11 与 15 的调用方）。
+    """
     backend = _backend()
     revision = backend.next_preview_revision(scope_id, supplier_id, asset_id)
     record = PreviewRecord(
@@ -465,12 +505,21 @@ def create_preview(
         revision=revision,
         columns=tuple(columns),
         created_at=datetime.now(timezone.utc),
+        asset_ids=tuple(str(item) for item in (asset_ids or [])),
+        context_digest=str(context_digest or ""),
     )
     return backend.insert_preview(record)
 
 
 def get_preview(scope_id: str, preview_id: str) -> PreviewRecord | None:
     return _backend().get_preview(scope_id, preview_id)
+
+
+def next_preview_revision(
+    scope_id: str, supplier_id: str, asset_id: str
+) -> int:
+    """同一份资料上的下一个预检修订号；确认导入据此判断旧预检是否已失效。"""
+    return int(_backend().next_preview_revision(scope_id, supplier_id, asset_id))
 
 
 def reusable_template(

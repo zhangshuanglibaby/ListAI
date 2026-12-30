@@ -471,3 +471,23 @@ def archive_product(
         return None
     assert error is not None
     raise error
+
+
+def delete_product(scope_id: str, product_id: str) -> bool:
+    """物理删除一条商品记录；只用于导入确认的逐款回滚。
+
+    导入确认按款原子保存：某款中途写入失败时，补偿删除该款本次新建的商品，
+    不留半套记录。历史修订、归档记录都不走这里。
+    """
+    candidate = (product_id or "").strip()
+    if not candidate:
+        return False
+    with _connection(write=True) as connection:
+        row = connection.execute(
+            text(
+                "DELETE FROM products WHERE product_id = :product_id "
+                "AND scope_id = :scope_id RETURNING product_id"
+            ),
+            {"product_id": candidate, "scope_id": scope_id},
+        ).first()
+    return row is not None

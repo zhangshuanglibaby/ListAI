@@ -35,27 +35,17 @@ PRIVATE_DATA_DIR_ENV = "LISTAI_PRIVATE_DATA_DIR"
 DEFAULT_PRIVATE_DATA_DIR = "/data/private"
 
 # 演示实例的本地样例清单：只是导入任务的输入样例，不写入任何已审批商品。
-SAMPLE_FILE_NAMES: tuple[str, ...] = (
-    "supplier-quote-backpack.csv",
-    "supplier-quote-tote.csv",
-    "product-notes.md",
+# 具体内容由 demo_samples 模块按场景（A 五规格重量争议 / B 资料完整）生成，
+# 报价表用代码生成最小 XLSX，不入库任何二进制夹具。
+from .demo_samples import (  # noqa: E402 - 样例内容集中在 demo_samples
+    VALID_SCENARIOS,
+    scenario_file_names,
+    scenario_files,
 )
 
-SAMPLE_FILE_CONTENTS: dict[str, str] = {
-    "supplier-quote-backpack.csv": (
-        "sku,name_cn,unit_price_cny,moq\n"
-        "BP-001,双肩背包 20L,58.00,100\n"
-        "BP-002,双肩背包 30L,72.50,80\n"
-    ),
-    "supplier-quote-tote.csv": (
-        "sku,name_cn,unit_price_cny,moq\n"
-        "TT-001,帆布托特包,23.00,200\n"
-    ),
-    "product-notes.md": (
-        "# 演示样例说明\n\n"
-        "这些文件只作为导入任务的输入样例，不包含任何已审批商品、刊登或价格结论。\n"
-    ),
-}
+SAMPLE_FILE_NAMES: tuple[str, ...] = tuple(
+    name for scenario in VALID_SCENARIOS for name in scenario_file_names(scenario)
+)
 
 # 工作台固定八个模块；任务 03 只启用工作台与设置，其余标明未启用。
 MODULES: tuple[dict[str, Any], ...] = (
@@ -254,14 +244,16 @@ def _connection(*, write: bool) -> Iterator[Any]:
 
 
 def _materialize_samples(scope_id: str) -> None:
-    """把样例清单写入本地私有目录；目录不可写时只保留清单，不阻断创建。"""
+    """把样例清单写入本地私有目录；目录不可写时只保留清单，不阻断创建。
+
+    样例按场景生成；同名文件只写一次（两个场景的文件名互不重叠）。
+    """
     target = _sample_directory(scope_id)
     try:
         target.mkdir(parents=True, exist_ok=True)
-        for file_name in SAMPLE_FILE_NAMES:
-            (target / file_name).write_text(
-                SAMPLE_FILE_CONTENTS[file_name], encoding="utf-8"
-            )
+        for scenario in VALID_SCENARIOS:
+            for item in scenario_files(scenario):
+                (target / item.file_name).write_bytes(item.data)
     except OSError as exc:
         LOGGER.warning(
             "demo sample files were not materialized (reason=%s)", type(exc).__name__

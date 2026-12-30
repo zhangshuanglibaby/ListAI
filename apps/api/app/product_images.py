@@ -371,6 +371,18 @@ class DatabaseImageBackend:
             ).first()
         return row is not None
 
+    def delete_for_product(self, scope_id: str, product_id: str) -> int:
+        """删除该商品下的全部关联记录；素材本身不受影响。"""
+        with _connection(write=True) as connection:
+            rows = connection.execute(
+                text(
+                    "DELETE FROM product_images WHERE scope_id = :scope_id "
+                    "AND product_id = :product_id RETURNING image_id"
+                ),
+                {"scope_id": scope_id, "product_id": product_id},
+            ).all()
+        return len(rows)
+
     def digest_exists(self, scope_id: str, product_id: str, digest: str) -> bool:
         with _connection(write=False) as connection:
             row = connection.execute(
@@ -500,3 +512,14 @@ def count_asset_links(scope_id: str, asset_id: str) -> int:
     if not asset_id:
         return 0
     return int(_backend().count_asset_links(scope_id, asset_id))
+
+
+def delete_product_images(scope_id: str, product_id: str) -> int:
+    """删除某商品下的全部图片关联；只用于导入确认的逐款回滚。
+
+    只删关联记录，不删除素材本身；调用方负责重新同步素材引用状态。
+    """
+    candidate = (product_id or "").strip()
+    if not candidate:
+        return 0
+    return int(_backend().delete_for_product(scope_id, candidate))

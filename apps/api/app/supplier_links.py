@@ -770,3 +770,61 @@ def list_offer_revisions(
     page = records[: int(limit)]
     next_cursor = encode_revision_cursor(page[-1]) if has_more and page else None
     return page, next_cursor
+
+
+def delete_supplier_product(scope_id: str, supplier_product_id: str) -> bool:
+    """物理删除一条货源关联；只用于导入确认的逐款回滚。
+
+    只删除本次新建的货源款记录，不改写任何历史供货修订。
+    """
+    candidate = (supplier_product_id or "").strip()
+    if not candidate:
+        return False
+    with _connection(write=True) as connection:
+        row = connection.execute(
+            text(
+                "DELETE FROM supplier_products WHERE supplier_product_id = :id "
+                "AND scope_id = :scope_id RETURNING supplier_product_id"
+            ),
+            {"id": candidate, "scope_id": scope_id},
+        ).first()
+    return row is not None
+
+
+def delete_supplier_sku(scope_id: str, supplier_sku_id: str) -> bool:
+    """物理删除一条货源规格及其全部供货修订；只用于导入确认的逐款回滚。"""
+    candidate = (supplier_sku_id or "").strip()
+    if not candidate:
+        return False
+    with _connection(write=True) as connection:
+        connection.execute(
+            text(
+                "DELETE FROM offer_revisions WHERE supplier_sku_id = :id "
+                "AND scope_id = :scope_id"
+            ),
+            {"id": candidate, "scope_id": scope_id},
+        )
+        row = connection.execute(
+            text(
+                "DELETE FROM supplier_skus WHERE supplier_sku_id = :id "
+                "AND scope_id = :scope_id RETURNING supplier_sku_id"
+            ),
+            {"id": candidate, "scope_id": scope_id},
+        ).first()
+    return row is not None
+
+
+def delete_offer_revision(scope_id: str, offer_revision_id: str) -> bool:
+    """物理删除一条供货修订；只用于导入确认的逐款回滚。"""
+    candidate = (offer_revision_id or "").strip()
+    if not candidate:
+        return False
+    with _connection(write=True) as connection:
+        row = connection.execute(
+            text(
+                "DELETE FROM offer_revisions WHERE offer_revision_id = :id "
+                "AND scope_id = :scope_id RETURNING offer_revision_id"
+            ),
+            {"id": candidate, "scope_id": scope_id},
+        ).first()
+    return row is not None
