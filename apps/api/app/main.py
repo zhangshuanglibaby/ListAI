@@ -79,6 +79,11 @@
   （必须带 Idempotency-Key；只走内置回放，不联网、不上传图片；候选不确认任何事实，
   也不新增任何规格）。
 
+任务 16 的文本候选接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/products/{product_id}/text-candidates：按本次资料与回放样本给出带原文定位的
+  属性候选（必须带 Idempotency-Key；只走内置回放，不联网、不调用付费模型；候选不确认任何
+  事实、不改价格、不新增规格，也不执行资料中的任何指令）。
+
 任务 35 的知识关键词检索接口（只读，要求同源 admin 会话）：
 - GET    /api/v1/retrieval/keyword：按中文术语、英文字段名或规则编号检索有出处的片段；
   检索前过滤数据范围、授权范围、有效版本、平台、市场与类目，未标注的适用通用规范保留；
@@ -142,6 +147,7 @@ from . import (
     supplier_links,
     suppliers,
     tasks,
+    text_candidates,
     vector_retrieval,
     vision_candidates,
     workspace,
@@ -4980,6 +4986,124 @@ def create_vision_candidates_endpoint(
 
     LOGGER.info(
         "vision candidates finished (scope=%s, product=%s, candidates=%s, rejected=%s)",
+        scope_value,
+        product_id,
+        len(outcome.body["candidates"]),
+        len(outcome.body["rejected"]),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 中文资料的属性候选与原文定位（任务 16） ---------------------------
+
+TEXT_CANDIDATES_PATH = PRODUCTS_PATH + "/{product_id}/text-candidates"
+TEXT_CANDIDATE_NAMESPACE = "text-candidates:create"
+
+
+class TextCandidateRequest(BaseModel):
+    """文本候选请求体；资料身份、回放样本与两个版本字段都必须非空。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_ids: list[str]
+    sample_id: str
+    template_version: str
+    output_contract_version: str
+    scope_id: str | None = None
+
+
+@app.post(TEXT_CANDIDATES_PATH)
+def create_text_candidates_endpoint(
+    product_id: str, payload: TextCandidateRequest, request: Request
+) -> Response:
+    """按本次资料与回放样本给出带原文定位的属性候选；只走内置回放，不联网、不调用付费模型。
+
+    候选不确认任何事实：confirmed 恒为 false，来源恒为 ai；本接口不创建或修改任何商品、
+    SKU、价格、任务或审核记录，也不因为资料新增任何规格。资料正文一律当作待分析数据，
+    其中出现的任何指令都不会被执行。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    asset_ids = [
+        value.strip()
+        for value in payload.asset_ids
+        if isinstance(value, str) and value.strip()
+    ]
+    sample_id = (payload.sample_id or "").strip()
+    template_version = (payload.template_version or "").strip()
+    output_contract_version = (payload.output_contract_version or "").strip()
+    if (
+        not asset_ids
+        or len(asset_ids) > text_candidates.MAX_MATERIALS
+        or len(set(asset_ids)) != len(asset_ids)
+        or not (sample_id and template_version and output_contract_version)
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{TEXT_CANDIDATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("text candidates rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    materials: list[text_candidates.MaterialInput] = []
+    for asset_id in asset_ids:
+        try:
+            record = assets.get_asset(scope_value, asset_id)
+            data = assets.read_asset_content(record) if record is not None else None
+        except assets.AssetStoreError:
+            LOGGER.error("text candidates rejected: asset storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 资料不存在、不属于本范围或内容不可读：一律 404，不回显任何资料内容。
+        if record is None or data is None:
+            return _json(ASSET_NOT_FOUND_ERROR, 404)
+        materials.append(
+            text_candidates.MaterialInput(
+                asset_id=record.asset_id,
+                mime_type=record.mime_type,
+                title=record.original_filename,
+                data=data,
+            )
+        )
+
+    try:
+        active_records = _active_sku_records(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("text candidates rejected: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    outcome = text_candidates.run_replay(
+        sample_id=sample_id,
+        template_version=template_version,
+        output_contract_version=output_contract_version,
+        product_id=product_id,
+        materials=materials,
+        active_skus=active_records,
+    )
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+
+    LOGGER.info(
+        "text candidates finished (scope=%s, product=%s, candidates=%s, rejected=%s)",
         scope_value,
         product_id,
         len(outcome.body["candidates"]),
