@@ -2081,6 +2081,213 @@ export async function createTextCandidates(params: {
   }
 }
 
+// 统一属性单位、口径与规格范围（任务 18）：只走内置回放，不联网、不调用付费模型、不落库。
+export interface NormalizeConversion {
+  from_value: string
+  from_unit: string
+  to_unit: string
+  factor: string
+  result: string
+  precision: string
+  rounded: boolean
+}
+
+export interface NormalizeEvidence {
+  source_kind: 'description_text' | 'spec_table' | 'image'
+  asset_id: string | null
+  image_id: string | null
+  digest: string | null
+  locator: TextCandidateLocator | null
+  region: { x: number; y: number; width: number; height: number } | null
+  quote: string
+  verified: boolean
+}
+
+export interface NormalizeSource {
+  source_kind: 'description_text' | 'spec_table' | 'image'
+  declared_attribute: string
+  attribute: string
+  meaning_basis?: string
+  raw_value: string | null
+  raw_unit: string | null
+  value: string | null
+  unit: string | null
+  declared_caliber: string | null
+  caliber?: string
+  conversion: NormalizeConversion | null
+  normalized_value?: string
+  normalized_unit?: string | null
+  scope: 'product' | 'sku' | 'unknown'
+  sku_id: string | null
+  size: string | null
+  color: string | null
+  confidence: number
+  low_confidence: boolean
+  source: string
+  confirmed: boolean
+  evidence: NormalizeEvidence
+  evidence_key: string
+  code?: string
+  message?: string
+}
+
+export interface NormalizeGroup {
+  group_id: string
+  attribute: string
+  label: string
+  caliber: string
+  caliber_label: string
+  normalized_value: string
+  normalized_unit: string | null
+  scope: 'product' | 'sku_subset' | 'sku' | 'unknown'
+  scope_label: string
+  declared_scopes: string[]
+  applicable_sku_ids: string[]
+  source_count: number
+  evidence_count: number
+  sources: NormalizeSource[]
+  confirmed: boolean
+}
+
+export interface NormalizeConflict {
+  attribute: string
+  caliber: string
+  code: string
+  overlapping_sku_ids: string[]
+  values: {
+    group_id: string
+    normalized_value: string
+    normalized_unit: string | null
+    scope: string
+  }[]
+  message: string
+}
+
+export interface NormalizeTemplateAttribute {
+  attribute: string
+  label: string
+  kind: string
+  canonical_unit: string | null
+  allowed_units: string[]
+  enum_values: string[]
+  has_caliber: boolean
+}
+
+export interface NormalizeTemplate {
+  version: string
+  attributes: NormalizeTemplateAttribute[]
+  calibers: { caliber: string; label: string }[]
+  conversion_precision: string
+}
+
+export interface NormalizeRejectedItem {
+  attribute: string
+  code: string
+  message: string
+}
+
+export interface NormalizeCandidatesPayload {
+  normalize_id: string
+  product_id: string
+  asset_ids: string[]
+  image_id: string | null
+  mode: string
+  model: string | null
+  display_name?: string | null
+  role: string
+  capability?: string
+  status: string
+  template: NormalizeTemplate
+  groups: NormalizeGroup[]
+  unconvertible: NormalizeSource[]
+  conflicts: NormalizeConflict[]
+  rejected: NormalizeRejectedItem[]
+  evidence_total: number
+  observation_count: number
+  input_summary: TextInputSummary & { image_id: string | null }
+  scope_expansion: string
+  needs_more_material: boolean
+}
+
+export type NormalizeCandidatesOutcome =
+  | { ok: true; data: NormalizeCandidatesPayload }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      options: string[]
+      pendingSkuIds: string[]
+    }
+
+export async function createNormalizeCandidates(params: {
+  productId: string
+  assetIds: string[]
+  imageId?: string | null
+  sampleId: string
+  templateVersion: string
+  outputContractVersion: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<NormalizeCandidatesOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    asset_ids: params.assetIds,
+    image_id: params.imageId ?? null,
+    sample_id: params.sampleId,
+    template_version: params.templateVersion,
+    output_contract_version: params.outputContractVersion,
+  }
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/normalize-candidates${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as NormalizeCandidatesPayload }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '属性规范化失败，请重试。',
+      options: Array.isArray(payload?.options) ? (payload.options as string[]) : [],
+      pendingSkuIds: Array.isArray(payload?.pending_sku_ids)
+        ? (payload.pending_sku_ids as string[])
+        : [],
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      options: [],
+      pendingSkuIds: [],
+    }
+  }
+}
+
 // 知识文档、版本与结构化片段（任务 34）：三类来源如实标注，片段按文档与版本隔离。
 export type KnowledgeSourceType = 'platform_snapshot' | 'enterprise_spec' | 'domain_terms'
 
