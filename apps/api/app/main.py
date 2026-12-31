@@ -132,6 +132,7 @@ from . import (
     demo_samples,
     evidence_review,
     extractions,
+    human_resume,
     image_quality,
     import_confirm,
     imports,
@@ -5855,6 +5856,193 @@ def create_evidence_review_observation_endpoint(
     if outcome.status_code != 200:
         return _json(outcome.body, outcome.status_code)
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 人工等待后安全恢复原工作流（任务 23） -----------------------------
+
+HUMAN_RESUME_PATH = PRODUCTS_PATH + "/{product_id}/human-resume"
+HUMAN_RESUME_WAITS_PATH = HUMAN_RESUME_PATH + "/waits"
+HUMAN_RESUME_NAMESPACE = "human-resume:coordinate"
+HUMAN_RESUME_WAIT_NAMESPACE = "human-resume:wait"
+
+
+class HumanResumeWaitRequest(BaseModel):
+    """进入人工等待：线程、检查点与等待原因必须明确；租约与执行槽在提交时释放。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: str
+    thread_id: str
+    checkpoint_id: str
+    waiting_reason: str
+    input_generation: int | None = None
+    lease_owner: str | None = None
+    lease_until: str | None = None
+    scope_id: str | None = None
+
+
+class HumanResumeRequest(BaseModel):
+    """恢复协调：决定与检查点都持久化后，才以原线程重新入队一次。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: str
+    thread_id: str
+    decision_id: str
+    current_input_version: str | None = None
+    scope_id: str | None = None
+
+
+@app.post(HUMAN_RESUME_WAITS_PATH)
+def create_human_resume_wait_endpoint(
+    product_id: str, payload: HumanResumeWaitRequest, request: Request
+) -> Response:
+    """等待节点：只做中断，并释放租约与执行槽。
+
+    重跑同一（任务、线程、输入代次）时命中已持久化的等待记录即纯中断：不写决定、
+    不调用模型、不创建文件，也不产生任何存储写入。恢复不等于确认：本端点不触碰
+    任何事实，``confirmed`` 仍然只能由人工采纳或修正置真。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    task_id = (payload.task_id or "").strip()
+    thread_id = (payload.thread_id or "").strip()
+    checkpoint_id = (payload.checkpoint_id or "").strip()
+    if not task_id or not thread_id or not checkpoint_id:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{HUMAN_RESUME_WAIT_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = human_resume.hold_for_human(
+            scope_id=scope_value,
+            product_id=product_id,
+            task_id=task_id,
+            thread_id=thread_id,
+            checkpoint_id=checkpoint_id,
+            waiting_reason=payload.waiting_reason,
+            input_generation=payload.input_generation,
+            lease_owner=payload.lease_owner,
+            lease_until=payload.lease_until,
+        )
+    except human_resume.ResumeStoreError:
+        LOGGER.error("human resume wait rejected: resume storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("human resume wait rejected: checkpoint storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.post(HUMAN_RESUME_PATH)
+def create_human_resume_endpoint(
+    product_id: str, payload: HumanResumeRequest, request: Request
+) -> Response:
+    """恢复协调：决定与检查点都持久化后，才以原线程重新入队一次。
+
+    决定早到、恢复失败与重复请求都收敛为一次有效继续；恢复前重读输入、问题与事实
+    修订，仍待补充则继续等待；新资料让旧路径失效时停止旧路径并提示重新核实，
+    绝不覆盖人工已确认的结果。本端点不确认任何事实。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    task_id = (payload.task_id or "").strip()
+    thread_id = (payload.thread_id or "").strip()
+    decision_id = (payload.decision_id or "").strip()
+    if not task_id or not thread_id or not decision_id:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{HUMAN_RESUME_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = human_resume.coordinate_resume(
+            scope_id=scope_value,
+            product_id=product_id,
+            task_id=task_id,
+            thread_id=thread_id,
+            decision_id=decision_id,
+            # 幂等键与恢复键合一：同一请求只推进一次有效继续。
+            resume_key=f"{namespace}:{idem_key}",
+            current_input_version=(payload.current_input_version or "").strip() or None,
+        )
+    except human_resume.ResumeStoreError:
+        LOGGER.error("human resume rejected: resume storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("human resume rejected: checkpoint storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("human resume rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    LOGGER.info(
+        "human resume coordinated (scope=%s, product=%s, thread=%s, resumed=%s, code=%s)",
+        scope_value,
+        product_id,
+        thread_id,
+        outcome.body.get("resumed"),
+        outcome.body.get("code"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.get(HUMAN_RESUME_PATH)
+def read_human_resume_endpoint(product_id: str, request: Request) -> Response:
+    """读取等待、恢复请求与完整历史；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    task_id = (request.query_params.get("task_id") or "").strip() or None
+    limit = request.query_params.get("limit")
+    try:
+        body = human_resume.read_resume_state(
+            scope_id=scope_value,
+            product_id=product_id,
+            task_id=task_id,
+            limit=int(limit) if limit else human_resume.DEFAULT_HISTORY_LIMIT,
+        )
+    except human_resume.ResumeStoreError:
+        LOGGER.error("human resume read rejected: resume storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
 
 
 # --- 知识文档、版本与结构化片段（任务 34） -----------------------------
