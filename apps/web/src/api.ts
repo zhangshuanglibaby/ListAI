@@ -5442,3 +5442,353 @@ export async function submitClaimReviewDecision(params: {
     params.csrfToken,
   )
 }
+
+// --- 本地模拟预览与整款导出预检（任务 31） -----------------------------
+
+export interface LocalPreviewNotice {
+  local_simulation: string
+  images: string
+  no_image_ack_label: string
+  precheck_status_label: string
+  final_status_label: string
+  final_status_note: string
+}
+
+export interface LocalPreviewExportContract {
+  version: string
+  columns: string[]
+  max_option_groups: number
+  status_value: string
+  published_on_online_store: boolean
+  image_columns: string[]
+  contains_local_paths: boolean
+  contains_image_links: boolean
+  written: boolean
+  preview_only: boolean
+}
+
+export interface LocalPreviewRule {
+  rule: string
+  source: string
+  source_kind: string
+  version: string
+  declared_level: string
+  declared_level_label: string
+  summary: string
+  applies_to: string
+  remedy: string
+}
+
+export interface LocalPreviewBlocking {
+  source: string
+  source_label: string
+  rule: string
+  rule_source: string
+  rule_version: string
+  level: string
+  reason: string
+  sku_ids: string[]
+  items: Record<string, unknown>[]
+  finding_id: string | null
+  check: string | null
+}
+
+export interface LocalPreviewVariantProblem {
+  reason: string
+  reason_label: string
+}
+
+export interface LocalPreviewVariant {
+  sku_id: string
+  options: { name: string; value: string }[]
+  option_names: string[]
+  price: string | null
+  currency: string | null
+  price_confirmed: boolean
+  confirmed_by: string | null
+  confirmed_at: string | null
+  confirmed_revision: number | null
+  problems: LocalPreviewVariantProblem[]
+  blocking: boolean
+  covered_by_copy: boolean
+  required_facts_covered: boolean
+  exported: boolean
+}
+
+export interface LocalPreviewImage {
+  image_id: string
+  asset_id: string
+  target_type: string
+  sku_id: string | null
+  purpose: string
+  mime_type?: string
+  original_filename?: string
+  digest?: string
+  width?: number
+  height?: number
+  available: boolean
+  content_path?: string
+  content_scope?: string
+  placeholder?: string
+  reason?: string
+  notice: string
+  exported: boolean
+}
+
+export interface LocalPreviewImagePlaceholder {
+  target_type: string
+  sku_id: string | null
+  reason: string
+  placeholder: string
+}
+
+export interface LocalPreviewNonExportedField {
+  field: string
+  reason: string
+  rule: string
+  exported: boolean
+  source: string
+  count?: number
+  option_names?: string[]
+}
+
+export interface LocalPreviewApprovalCurrency {
+  rule: string
+  rule_source: string
+  rule_version: string
+  current: boolean
+  drift: Record<string, unknown>[]
+  drift_dimensions: string[]
+}
+
+export interface LocalPreviewProduct {
+  product_id: string
+  listing_id: string
+  handle: string
+  market: string
+  channel: string
+  listing_status: string
+  eligible: boolean
+  state: string
+  state_label: string
+  target: { revision_id: string | null; revision_version: number | null }
+  current: { revision_id: string | null; revision_version: number | null }
+  approval: Record<string, unknown> | null
+  approval_currency: LocalPreviewApprovalCurrency | null
+  context: Record<string, unknown>
+  content: { title: string; body: string; bullets: string[] } | null
+  blocking: LocalPreviewBlocking[]
+  blocking_count: number
+  blocking_sources: string[]
+  blocking_rules: string[]
+  blocked_sku_ids: string[]
+  warnings: { finding_id: string; rule: string; reason: string; reason_recorded: boolean }[]
+  warning_count: number
+  variants: LocalPreviewVariant[]
+  variant_count: number
+  variant_sku_ids: string[]
+  price_summary: {
+    rule: string
+    currency: string
+    total_variants: number
+    confirmed_count: number
+    missing_sku_ids: string[]
+    price_complete: boolean
+  }
+  checks: Record<string, unknown>[]
+  required_checks_passed: boolean
+  failed_checks: string[]
+  images: LocalPreviewImage[]
+  image_count: number
+  image_placeholders: LocalPreviewImagePlaceholder[]
+  image_notice: string
+  non_exported_fields: LocalPreviewNonExportedField[]
+  exported_columns: string[]
+  binding: Record<string, unknown>
+  read_only: boolean
+}
+
+export interface LocalPreviewExcluded {
+  product_id: string
+  listing_id: string
+  target_revision_id: string | null
+  target_revision_version: number | null
+  sources: string[]
+  rules: string[]
+  sku_ids: string[]
+  variant_sku_ids: string[]
+  reasons: {
+    source: string
+    source_label: string
+    rule: string
+    reason: string
+    sku_ids: string[]
+  }[]
+}
+
+export interface LocalPreviewNoImageConfirmation {
+  required: boolean
+  field: string
+  label: string
+  notice: string
+  image_count: number
+  csv_contains_images: boolean
+  exported_image_columns: string[]
+  acknowledged: boolean
+}
+
+export interface LocalPreviewState {
+  preview_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  notices: LocalPreviewNotice
+  export_contract: LocalPreviewExportContract
+  rules: LocalPreviewRule[]
+  preview_id: string
+  preview_digest: string
+  products: LocalPreviewProduct[]
+  counts: {
+    products: number
+    skus: number
+    eligible_products: number
+    excluded_products: number
+    eligible_skus: number
+    excluded_skus: number
+    blocking: number
+    images: number
+  }
+  eligible_product_ids: string[]
+  excluded: LocalPreviewExcluded[]
+  full_set: Record<string, string[]>
+  no_image_confirmation: LocalPreviewNoImageConfirmation
+  selection_required: boolean
+  can_continue: boolean
+  writes: number
+  read_only: boolean
+  guarantees: Record<string, unknown>
+}
+
+export interface LocalPreviewSelectionResult {
+  preview_id: string
+  preview_digest: string
+  selection: {
+    product_ids: string[]
+    sku_ids: Record<string, string[]>
+    product_count: number
+    sku_count: number
+    selection_digest: string
+    explicit: boolean
+  }
+  no_image_confirmation: LocalPreviewNoImageConfirmation
+  status: string
+  status_label: string
+  final_status_label: string
+  ready_for_export: boolean
+  export_written: boolean
+  file_created: boolean
+  export_id: string | null
+  message: string
+  writes: number
+  read_only: boolean
+  guarantees: Record<string, unknown>
+}
+
+export type LocalPreviewOutcome<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      body: Record<string, unknown> | null
+    }
+
+export interface LocalPreviewTarget {
+  product_id: string
+  listing_id?: string | null
+  revision_id?: string | null
+  revision_version?: number | null
+}
+
+async function localPreviewPost<T>(
+  path: string,
+  body: unknown,
+  csrfToken: string,
+): Promise<LocalPreviewOutcome<T>> {
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as T }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '预检失败，请重试。',
+      body: payload,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      body: null,
+    }
+  }
+}
+
+export async function requestLocalPreview(params: {
+  targets: LocalPreviewTarget[]
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<LocalPreviewOutcome<LocalPreviewState>> {
+  return localPreviewPost<LocalPreviewState>(
+    '/api/v1/exports/preview',
+    { scope_id: params.scopeId ?? null, targets: params.targets },
+    params.csrfToken,
+  )
+}
+
+export async function requestLocalPreviewSelection(params: {
+  targets: LocalPreviewTarget[]
+  previewId: string
+  previewDigest: string
+  selection: { product_id: string; sku_ids: string[] }[]
+  ackNoImages: boolean
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<LocalPreviewOutcome<LocalPreviewSelectionResult>> {
+  return localPreviewPost<LocalPreviewSelectionResult>(
+    '/api/v1/exports/preview/selection',
+    {
+      scope_id: params.scopeId ?? null,
+      targets: params.targets,
+      preview_id: params.previewId,
+      preview_digest: params.previewDigest,
+      selection: params.selection,
+      ack_no_images: params.ackNoImages,
+    },
+    params.csrfToken,
+  )
+}
