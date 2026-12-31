@@ -139,6 +139,7 @@ from . import (
     mapping,
     mapping_suggestions,
     model_modes,
+    normalize_candidates,
     product_images,
     products,
     reimport_diff,
@@ -5108,6 +5109,138 @@ def create_text_candidates_endpoint(
         product_id,
         len(outcome.body["candidates"]),
         len(outcome.body["rejected"]),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 统一属性单位、口径与规格范围（任务 18） ---------------------------
+
+NORMALIZE_CANDIDATES_PATH = PRODUCTS_PATH + "/{product_id}/normalize-candidates"
+NORMALIZE_CANDIDATE_NAMESPACE = "normalize-candidates:create"
+
+
+class NormalizeCandidateRequest(BaseModel):
+    """规范化请求体；资料身份、回放样本与两个版本字段都必须非空。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_ids: list[str]
+    sample_id: str
+    template_version: str
+    output_contract_version: str
+    image_id: str | None = None
+    scope_id: str | None = None
+
+
+@app.post(NORMALIZE_CANDIDATES_PATH)
+def create_normalize_candidates_endpoint(
+    product_id: str, payload: NormalizeCandidateRequest, request: Request
+) -> Response:
+    """把本次候选统一成规范分组；只走内置回放，不联网、不调用付费模型、不落库。
+
+    结果不确认任何事实：每个分组 confirmed 恒为 false，来源恒为 ai；本接口不创建或修改
+    任何商品、SKU、价格、任务或审核记录，也不因为资料或图片新增任何规格。分组完全由
+    本次候选集合确定性推导：重复处理不会累加证据，范围未知的候选也不会被扩大到整款。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    asset_ids = [
+        value.strip()
+        for value in payload.asset_ids
+        if isinstance(value, str) and value.strip()
+    ]
+    sample_id = (payload.sample_id or "").strip()
+    template_version = (payload.template_version or "").strip()
+    output_contract_version = (payload.output_contract_version or "").strip()
+    image_id = (payload.image_id or "").strip() or None
+    if (
+        not asset_ids
+        or len(asset_ids) > text_candidates.MAX_MATERIALS
+        or len(set(asset_ids)) != len(asset_ids)
+        or not (sample_id and template_version and output_contract_version)
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{NORMALIZE_CANDIDATE_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("normalize candidates rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    materials: list[text_candidates.MaterialInput] = []
+    for asset_id in asset_ids:
+        try:
+            record = assets.get_asset(scope_value, asset_id)
+            data = assets.read_asset_content(record) if record is not None else None
+        except assets.AssetStoreError:
+            LOGGER.error("normalize candidates rejected: asset storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 资料不存在、不属于本范围或内容不可读：一律 404，不回显任何资料内容。
+        if record is None or data is None:
+            return _json(ASSET_NOT_FOUND_ERROR, 404)
+        materials.append(
+            text_candidates.MaterialInput(
+                asset_id=record.asset_id,
+                mime_type=record.mime_type,
+                title=record.original_filename,
+                data=data,
+            )
+        )
+
+    if image_id is not None:
+        try:
+            image = product_images.get_image(scope_value, image_id)
+        except product_images.ImageStoreError:
+            LOGGER.error("normalize candidates rejected: image storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 图片不存在或不属于该商品：一律 404，不回显任何图片内容。
+        if image is None or image.product_id != product_id:
+            return _json(IMAGE_NOT_FOUND_ERROR, 404)
+
+    try:
+        active_records = _active_sku_records(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("normalize candidates rejected: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    outcome = normalize_candidates.run_replay(
+        sample_id=sample_id,
+        template_version=template_version,
+        output_contract_version=output_contract_version,
+        product_id=product_id,
+        materials=materials,
+        image_id=image_id,
+        active_skus=active_records,
+    )
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+
+    LOGGER.info(
+        "normalize candidates finished (scope=%s, product=%s, groups=%s, unconvertible=%s, conflicts=%s)",
+        scope_value,
+        product_id,
+        len(outcome.body["groups"]),
+        len(outcome.body["unconvertible"]),
+        len(outcome.body["conflicts"]),
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
 
