@@ -2288,6 +2288,258 @@ export async function createNormalizeCandidates(params: {
   }
 }
 
+// 识别语义冲突并列出待核实问题（任务 19）：只走内置回放，不联网、不调用付费模型、不落库。
+export interface ConflictEvidence {
+  source_kind: string | null
+  asset_id: string | null
+  image_id: string | null
+  locator: TextCandidateLocator | null
+  region: { x: number; y: number; width: number; height: number } | null
+  quote: string | null
+  verified: boolean | null
+}
+
+export interface ConflictCandidate {
+  candidate_id: string
+  kind: 'normalized_group' | 'claim'
+  attribute: string
+  label: string
+  caliber: string
+  caliber_label: string
+  value: string
+  unit: string | null
+  scope: string
+  scope_label: string
+  applicable_sku_ids: string[]
+  group_id: string | null
+  evidence_count: number
+  confidence?: number
+  evidence: ConflictEvidence[]
+  source: string
+  confirmed: boolean
+}
+
+export interface ConflictKnowledgeRef {
+  source: string
+  version: string
+  statement: string
+}
+
+export interface ConflictComparison {
+  comparison_id: string
+  judgment_id: string
+  relation: string
+  relation_label: string
+  attribute: string
+  caliber: string | null
+  candidate_ids: string[]
+  rationale: string
+  knowledge_refs: ConflictKnowledgeRef[]
+  evidence: ConflictEvidence[]
+  confirmed: boolean
+}
+
+export interface ConflictLocate {
+  candidate_ids: string[]
+  group_ids: string[]
+  asset_ids: string[]
+  image_ids: string[]
+  cells: { asset_id: string | null; sheet: string; cell: string; header: string | null }[]
+  text_offsets: { asset_id: string | null; offset: number; length: number }[]
+  regions: { image_id: string | null; x: number; y: number; width: number; height: number }[]
+  sku_ids: string[]
+}
+
+export interface ConflictIssue {
+  issue_id: string
+  issue_key: string
+  position: number
+  rule: string
+  rule_version: string
+  rule_source: string
+  rule_source_kind: string
+  rule_declared_level: string
+  level: 'blocking' | 'warning' | 'advisory'
+  level_label: string
+  blocking: boolean
+  category: string
+  category_label: string
+  code: string
+  attribute: string | null
+  attribute_label: string | null
+  caliber: string | null
+  caliber_label: string | null
+  related_sku_ids: string[]
+  candidate_ids: string[]
+  evidence: ConflictEvidence[]
+  knowledge_refs: ConflictKnowledgeRef[]
+  reason: string
+  remediation: string
+  recheck: string
+  status: string
+  confirmed: boolean
+  locate: ConflictLocate
+}
+
+export interface ConflictRule {
+  rule: string
+  source: string
+  source_kind: string
+  version: string
+  declared_level: string
+  declared_level_label: string
+  summary: string
+}
+
+export interface ConflictCoverage {
+  field_code: string
+  attribute: string
+  caliber: string
+  required: boolean
+  applicable_level: string
+  applicable_sku_ids: string[]
+  missing_sku_ids: string[]
+  covered: boolean
+  product_declared: boolean
+}
+
+export interface ConflictRejectedItem {
+  code: string
+  message: string
+  attribute?: string
+  judgment_id?: string
+  candidate_ids?: string[]
+}
+
+export interface ConflictAnalysisPayload {
+  analysis_id: string
+  product_id: string
+  asset_ids: string[]
+  image_id: string | null
+  mode: string
+  model: string | null
+  display_name?: string | null
+  role: string
+  capability?: string
+  status: string
+  template: {
+    version: string
+    output_contract_version: string
+    rules: ConflictRule[]
+    relations: { relation: string; label: string }[]
+    categories: { category: string; label: string }[]
+    levels: { level: string; label: string }[]
+    required_fields: { field_code: string; required: boolean; applicable_level: string }[]
+  }
+  candidates: ConflictCandidate[]
+  comparisons: ConflictComparison[]
+  issues: ConflictIssue[]
+  rejected: ConflictRejectedItem[]
+  normalize: {
+    normalize_id: string
+    group_count: number
+    evidence_total: number
+    observation_count: number
+    conflicts: NormalizeConflict[]
+    unconvertible_count: number
+    rejected_count: number
+    rejected: NormalizeRejectedItem[]
+  }
+  coverage: ConflictCoverage[]
+  blocking_count: number
+  warning_count: number
+  advisory_count: number
+  issue_count: number
+  needs_more_material: boolean
+  scope_expansion: string
+  guarantees: {
+    auto_confirm: boolean
+    majority_vote: boolean
+    silent_evidence_drop: boolean
+    scope_expansion: string
+  }
+  input_summary: TextInputSummary & { image_id: string | null }
+}
+
+export type ConflictAnalysisOutcome =
+  | { ok: true; data: ConflictAnalysisPayload }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      options: string[]
+      pendingSkuIds: string[]
+    }
+
+export async function createConflictAnalysis(params: {
+  productId: string
+  assetIds: string[]
+  imageId?: string | null
+  sampleId: string
+  templateVersion: string
+  outputContractVersion: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ConflictAnalysisOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    asset_ids: params.assetIds,
+    image_id: params.imageId ?? null,
+    sample_id: params.sampleId,
+    template_version: params.templateVersion,
+    output_contract_version: params.outputContractVersion,
+  }
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/conflict-analysis${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as ConflictAnalysisPayload }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '冲突分析失败，请重试。',
+      options: Array.isArray(payload?.options) ? (payload.options as string[]) : [],
+      pendingSkuIds: Array.isArray(payload?.pending_sku_ids)
+        ? (payload.pending_sku_ids as string[])
+        : [],
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      options: [],
+      pendingSkuIds: [],
+    }
+  }
+}
+
 // 知识文档、版本与结构化片段（任务 34）：三类来源如实标注，片段按文档与版本隔离。
 export type KnowledgeSourceType = 'platform_snapshot' | 'enterprise_spec' | 'domain_terms'
 

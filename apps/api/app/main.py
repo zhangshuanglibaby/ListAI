@@ -128,6 +128,7 @@ from . import (
     assets,
     attributes,
     cited_answers,
+    conflict_analysis,
     demo_samples,
     extractions,
     image_quality,
@@ -5241,6 +5242,138 @@ def create_normalize_candidates_endpoint(
         len(outcome.body["groups"]),
         len(outcome.body["unconvertible"]),
         len(outcome.body["conflicts"]),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 识别语义冲突并列出待核实问题（任务 19） ---------------------------
+
+CONFLICT_ANALYSIS_PATH = PRODUCTS_PATH + "/{product_id}/conflict-analysis"
+CONFLICT_ANALYSIS_NAMESPACE = "conflict-analysis:create"
+
+
+class ConflictAnalysisRequest(BaseModel):
+    """冲突分析请求体；资料身份、回放样本与两个版本字段都必须非空。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_ids: list[str]
+    sample_id: str
+    template_version: str
+    output_contract_version: str
+    image_id: str | None = None
+    scope_id: str | None = None
+
+
+@app.post(CONFLICT_ANALYSIS_PATH)
+def create_conflict_analysis_endpoint(
+    product_id: str, payload: ConflictAnalysisRequest, request: Request
+) -> Response:
+    """在规范分组之上识别语义冲突并列出待核实问题；只走内置回放，不联网、不落库。
+
+    结果不确认任何事实、不替运营者做任何取舍：每条问题的 confirmed 恒为 false、状态恒为
+    OPEN，语义判断只能引用本次真实存在的候选 ID。本接口不创建或修改任何商品、SKU、价格、
+    任务、审核或问题记录；问题集合完全由本次输入确定性推导，重复分析同一输入不会重复开问题。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    asset_ids = [
+        value.strip()
+        for value in payload.asset_ids
+        if isinstance(value, str) and value.strip()
+    ]
+    sample_id = (payload.sample_id or "").strip()
+    template_version = (payload.template_version or "").strip()
+    output_contract_version = (payload.output_contract_version or "").strip()
+    image_id = (payload.image_id or "").strip() or None
+    if (
+        not asset_ids
+        or len(asset_ids) > text_candidates.MAX_MATERIALS
+        or len(set(asset_ids)) != len(asset_ids)
+        or not (sample_id and template_version and output_contract_version)
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{CONFLICT_ANALYSIS_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("conflict analysis rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    materials: list[text_candidates.MaterialInput] = []
+    for asset_id in asset_ids:
+        try:
+            record = assets.get_asset(scope_value, asset_id)
+            data = assets.read_asset_content(record) if record is not None else None
+        except assets.AssetStoreError:
+            LOGGER.error("conflict analysis rejected: asset storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 资料不存在、不属于本范围或内容不可读：一律 404，不回显任何资料内容。
+        if record is None or data is None:
+            return _json(ASSET_NOT_FOUND_ERROR, 404)
+        materials.append(
+            text_candidates.MaterialInput(
+                asset_id=record.asset_id,
+                mime_type=record.mime_type,
+                title=record.original_filename,
+                data=data,
+            )
+        )
+
+    if image_id is not None:
+        try:
+            image = product_images.get_image(scope_value, image_id)
+        except product_images.ImageStoreError:
+            LOGGER.error("conflict analysis rejected: image storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 图片不存在或不属于该商品：一律 404，不回显任何图片内容。
+        if image is None or image.product_id != product_id:
+            return _json(IMAGE_NOT_FOUND_ERROR, 404)
+
+    try:
+        active_records = _active_sku_records(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("conflict analysis rejected: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    outcome = conflict_analysis.run_replay(
+        sample_id=sample_id,
+        template_version=template_version,
+        output_contract_version=output_contract_version,
+        product_id=product_id,
+        materials=materials,
+        image_id=image_id,
+        active_skus=active_records,
+    )
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+
+    LOGGER.info(
+        "conflict analysis finished (scope=%s, product=%s, candidates=%s, issues=%s, blocking=%s)",
+        scope_value,
+        product_id,
+        len(outcome.body["candidates"]),
+        len(outcome.body["issues"]),
+        outcome.body["blocking_count"],
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
 
