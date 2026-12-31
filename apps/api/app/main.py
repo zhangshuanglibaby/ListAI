@@ -130,6 +130,7 @@ from . import (
     cited_answers,
     conflict_analysis,
     demo_samples,
+    evidence_review,
     extractions,
     image_quality,
     import_confirm,
@@ -959,6 +960,9 @@ def read_workbench(request: Request, scope_id: str | None = None) -> Response:
 
     # 任务 03 不产生任何待办；待办数必须等于条目数，不虚构数量。
     todo_items: list[dict[str, Any]] = []
+    # 任务 22：核实待办按当前范围重算；存储不可用时如实返回 0，不虚构数量。
+    review_summary = evidence_review.workbench_summary(scope.scope_id)
+    todo_items.extend(review_summary["items"])
     payload: dict[str, Any] = {
         "scope_id": scope.scope_id,
         "scope": {
@@ -970,6 +974,7 @@ def read_workbench(request: Request, scope_id: str | None = None) -> Response:
         "modules": workspace.modules_payload(),
         "todos": {"total": len(todo_items), "items": todo_items},
         "samples": samples,
+        "review": review_summary,
     }
     if not todo_items:
         payload["empty_state"] = {"actions": ["import", "demo"]}
@@ -5552,6 +5557,304 @@ def get_understanding_workflow_endpoint(
             404,
         )
     return _json(snapshot, 200)
+
+
+# --- 在三栏工作区核实商品事实（任务 22） -------------------------------
+
+EVIDENCE_REVIEW_QUEUE_PATH = "/api/v1/evidence-review/queue"
+EVIDENCE_REVIEW_SESSIONS_PATH = PRODUCTS_PATH + "/{product_id}/evidence-review/sessions"
+EVIDENCE_REVIEW_WORKSPACE_PATH = (
+    PRODUCTS_PATH + "/{product_id}/evidence-review/threads/{thread_id}"
+)
+EVIDENCE_REVIEW_DECISIONS_PATH = PRODUCTS_PATH + "/{product_id}/evidence-review/decisions"
+EVIDENCE_REVIEW_OBSERVATIONS_PATH = (
+    PRODUCTS_PATH + "/{product_id}/evidence-review/observations"
+)
+EVIDENCE_REVIEW_DECISION_NAMESPACE = "evidence-review:decide"
+EVIDENCE_REVIEW_OBSERVATION_NAMESPACE = "evidence-review:observe"
+EVIDENCE_REVIEW_SESSION_NAMESPACE = "evidence-review:session"
+
+
+class EvidenceReviewSessionRequest(BaseModel):
+    """把 #21 线程里的待核实问题登记为待审项；同一问题重复登记不重复开。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    thread_id: str
+    scope_id: str | None = None
+
+
+class EvidenceReviewDecisionRequest(BaseModel):
+    """一条人工核实决定：决定、理由、证据与预期档案修订都必须明确。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    thread_id: str
+    issue_key: str
+    decision: str
+    reason: str
+    expected_revision: int
+    candidate_id: str | None = None
+    observation_id: str | None = None
+    corrected_value: str | None = None
+    corrected_unit: str | None = None
+    corrected_caliber: str | None = None
+    corrected_scope: str | None = None
+    applicable_sku_ids: list[str] | None = None
+    evidence: list[dict[str, Any]] | None = None
+    recheck_passed: bool | None = None
+    filters: dict[str, Any] | None = None
+    scope_id: str | None = None
+
+
+class EvidenceReviewObservationRequest(BaseModel):
+    """再次导入的新证据：属性、口径、适用范围、取值与预期档案修订。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    attribute_code: str
+    caliber: str
+    scope: str
+    value: str
+    unit: str | None = None
+    expected_revision: int
+    thread_id: str | None = None
+    applicable_sku_ids: list[str] | None = None
+    asset_id: str | None = None
+    locator: str | None = None
+    source: str = "reimport"
+    scope_id: str | None = None
+
+
+@app.get(EVIDENCE_REVIEW_QUEUE_PATH)
+def read_evidence_review_queue(request: Request) -> Response:
+    """待审列表：按阻断级别、问题类型、商品与状态筛选；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    try:
+        outcome = evidence_review.build_queue(
+            scope_id=scope_value,
+            level=request.query_params.get("level"),
+            category=request.query_params.get("category"),
+            product_id=request.query_params.get("product_id"),
+            status=request.query_params.get("status"),
+            cursor=request.query_params.get("cursor"),
+            limit=request.query_params.get("limit")
+            or evidence_review.DEFAULT_QUEUE_LIMIT,
+        )
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("evidence review queue rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    return _json(outcome.body, outcome.status_code)
+
+
+@app.post(EVIDENCE_REVIEW_SESSIONS_PATH)
+def create_evidence_review_session_endpoint(
+    product_id: str, payload: EvidenceReviewSessionRequest, request: Request
+) -> Response:
+    """把 #21 线程里的待核实问题登记为待审项；相同问题复发时新开并保留历史。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    thread_id = (payload.thread_id or "").strip()
+    if not thread_id:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{EVIDENCE_REVIEW_SESSION_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = evidence_review.register_session(
+            scope_id=scope_value, product_id=product_id, thread_id=thread_id
+        )
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("evidence review session rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("evidence review session rejected: checkpoint storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.get(EVIDENCE_REVIEW_WORKSPACE_PATH)
+def read_evidence_review_workspace_endpoint(
+    product_id: str, thread_id: str, request: Request
+) -> Response:
+    """三栏证据工作区：证据、候选与问题；选定规格联动单元格或原图，其他规格只作对照。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    try:
+        outcome = evidence_review.build_workspace(
+            scope_id=scope_value,
+            product_id=product_id,
+            thread_id=thread_id,
+            issue_key=request.query_params.get("issue_key"),
+            candidate_id=request.query_params.get("candidate_id"),
+            level=request.query_params.get("level"),
+            category=request.query_params.get("category"),
+            status=request.query_params.get("status"),
+        )
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("evidence review workspace rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("evidence review workspace rejected: checkpoint storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    return _json(outcome.body, outcome.status_code)
+
+
+@app.post(EVIDENCE_REVIEW_DECISIONS_PATH)
+def create_evidence_review_decision_endpoint(
+    product_id: str, payload: EvidenceReviewDecisionRequest, request: Request
+) -> Response:
+    """保存一条人工核实决定；这是唯一能把事实标记为已确认的入口。
+
+    决定、事实修订、问题状态与待恢复意图在同一事务里提交；同一决定只生效一次；
+    旧页写入冲突时返回 409 并原样回显未提交内容。机器、模型与工作流都不能替人确认。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    thread_id = (payload.thread_id or "").strip()
+    issue_key = (payload.issue_key or "").strip()
+    decision = (payload.decision or "").strip()
+    if not thread_id or not issue_key or not decision or int(payload.expected_revision) < 0:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{EVIDENCE_REVIEW_DECISION_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = evidence_review.apply_decision(
+            scope_id=scope_value,
+            product_id=product_id,
+            thread_id=thread_id,
+            issue_key=issue_key,
+            decision=decision,
+            # 幂等键与决定键合一：同一决定只生效一次。
+            decision_key=f"{namespace}:{idem_key}",
+            expected_revision=int(payload.expected_revision),
+            reason=payload.reason,
+            actor="admin",
+            candidate_id=payload.candidate_id,
+            observation_id=payload.observation_id,
+            corrected_value=payload.corrected_value,
+            corrected_unit=payload.corrected_unit,
+            corrected_caliber=payload.corrected_caliber,
+            corrected_scope=payload.corrected_scope,
+            applicable_sku_ids=payload.applicable_sku_ids,
+            evidence=payload.evidence,
+            recheck_passed=payload.recheck_passed,
+            filters=payload.filters,
+        )
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("evidence review decision rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("evidence review decision rejected: checkpoint storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    LOGGER.info(
+        "evidence review decision saved (scope=%s, product=%s, issue=%s, decision=%s, revision=%s)",
+        scope_value,
+        product_id,
+        issue_key,
+        decision,
+        outcome.body.get("revision"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.post(EVIDENCE_REVIEW_OBSERVATIONS_PATH)
+def create_evidence_review_observation_endpoint(
+    product_id: str, payload: EvidenceReviewObservationRequest, request: Request
+) -> Response:
+    """登记再次导入的新证据：保留已确认取值，新证据待复核，不覆盖任何既有事实。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    if (
+        not (payload.attribute_code or "").strip()
+        or not (payload.caliber or "").strip()
+        or not (payload.scope or "").strip()
+        or not (payload.value or "").strip()
+        or int(payload.expected_revision) < 0
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{EVIDENCE_REVIEW_OBSERVATION_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = evidence_review.ingest_observation(
+            scope_id=scope_value,
+            product_id=product_id,
+            attribute_code=payload.attribute_code,
+            caliber=payload.caliber,
+            scope=payload.scope,
+            value=payload.value,
+            unit=payload.unit,
+            expected_revision=int(payload.expected_revision),
+            thread_id=(payload.thread_id or "").strip() or None,
+            applicable_sku_ids=payload.applicable_sku_ids,
+            asset_id=payload.asset_id,
+            locator=payload.locator,
+            source=payload.source,
+        )
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("evidence review observation rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
 
 
 # --- 知识文档、版本与结构化片段（任务 34） -----------------------------
