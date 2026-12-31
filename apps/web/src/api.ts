@@ -4614,3 +4614,493 @@ export async function markListingGenerationImpact(params: {
     params.csrfToken,
   )
 }
+
+// --- #29 逐字段编辑、重生成与比较版本 -----------------------------------
+
+export interface ListingRevisionGuarantees {
+  auto_confirm: boolean
+  auto_approve: boolean
+  human_only: boolean
+  machine_may_confirm: boolean
+  machine_may_approve: boolean
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  edit_is_approval: boolean
+  history_read_only: boolean
+  revision_update_path: string
+  may_change_sku: boolean
+  may_change_price: boolean
+  may_change_chinese_source: boolean
+  may_change_facts: boolean
+  adopt_updates_only_selected_field: boolean
+  regeneration_uses_generation_verifier: boolean
+  candidate_auto_adopted: boolean
+  rejected_candidate_keeps_manuscript: boolean
+  failed_candidate_keeps_manuscript: boolean
+  late_candidate_keeps_manuscript: boolean
+  conflict_keeps_draft: boolean
+  candidate_shows_diff_only: boolean
+}
+
+export interface ListingRevisionStatement {
+  text: string
+  fact_ids: string[]
+  applies_to_kind: string
+  applies_to_sku_ids: string[]
+}
+
+export interface ListingRevisionField {
+  field: string
+  statements: ListingRevisionStatement[]
+}
+
+export interface ListingRevisionFieldSource {
+  source_kind: string
+  source_label: string
+  source_id: string
+  source_version: number | null
+  fact_revision: number
+  at: string | null
+}
+
+export interface ListingRevisionContent {
+  title: string
+  body: string
+  bullets: string[]
+}
+
+export interface ListingRevisionSnapshot {
+  listing_id: string
+  listing_revision: number
+  variants: Array<{ sku_id: string; options: Array<{ name: string; value: string }> }>
+  amounts: Array<{ sku_id: string; price: string | null; currency: string | null }>
+  listing_price: string | null
+  read_only: boolean
+}
+
+export interface ListingRevision {
+  revision_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  version: number
+  parent_revision_id: string | null
+  parent_version: number | null
+  source_kind: string
+  source_label: string
+  source_id: string
+  fact_revision: number
+  listing_revision: number
+  input_version: string | null
+  fields: ListingRevisionField[]
+  content: ListingRevisionContent
+  field_sources: Record<string, ListingRevisionFieldSource>
+  changed_fields: string[]
+  listing_snapshot: ListingRevisionSnapshot
+  content_digest: string
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  read_only: boolean
+  created_at: string | null
+}
+
+export interface ListingRevisionDiff {
+  field: string
+  field_label: string
+  changed: boolean
+  current_text: string
+  candidate_text: string
+  current_statements: ListingRevisionStatement[]
+  candidate_statements: ListingRevisionStatement[]
+  added: string[]
+  removed: string[]
+  full_content_included: boolean
+}
+
+export interface ListingRevisionCandidate {
+  candidate_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  field: string
+  field_label: string
+  style: string
+  status: string
+  status_label: string
+  base_revision_id: string
+  base_version: number
+  fact_revision: number | null
+  listing_revision: number | null
+  input_version: string | null
+  input_digest: string | null
+  candidate_fields: ListingRevisionField | null
+  diff: ListingRevisionDiff | null
+  violations: Array<Record<string, unknown>>
+  rejected_reason: string | null
+  failure_code: string | null
+  failure_message: string | null
+  adopted_revision_id: string | null
+  requested_at: string | null
+  resolved_at: string | null
+  decided_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ListingRevisionEvent {
+  event_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string | null
+  revision_id: string | null
+  candidate_id: string | null
+  kind: string
+  detail: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface ListingRevisionState {
+  revision_version: string
+  capability: string
+  mode: string
+  model: string | null
+  display_name: string | null
+  scope_id: string
+  product_id: string
+  listing_id: string | null
+  revisions: ListingRevision[]
+  current_revision: ListingRevision | null
+  candidates: ListingRevisionCandidate[]
+  history: ListingRevisionEvent[]
+  history_truncated: boolean
+  history_read_only: boolean
+  guarantees: ListingRevisionGuarantees
+}
+
+export interface ListingRevisionResult {
+  revision_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  revision: ListingRevision | null
+  parent_version?: number
+  unchanged?: Record<string, unknown>
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  history: ListingRevisionEvent[]
+  guarantees: ListingRevisionGuarantees
+}
+
+export interface ListingRevisionRegenerationAccepted {
+  revision_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  accepted: boolean
+  task_id: string
+  trace_id: string | null
+  query_path: string
+  candidate: ListingRevisionCandidate | null
+  auto_adopted: boolean
+  current_version: number
+  guarantees: ListingRevisionGuarantees
+}
+
+export interface ListingRevisionRegenerationRun {
+  revision_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  candidate: ListingRevisionCandidate | null
+  current_version: number
+  current_revision: ListingRevision | null
+  manuscript_rewritten: boolean
+  auto_adopted: boolean
+  draft_preserved: boolean
+  usable: boolean
+  diff: ListingRevisionDiff | null
+  stale?: boolean
+  violations?: Array<Record<string, unknown>>
+  failure?: { code: string; message: string } | null
+  guarantees: ListingRevisionGuarantees
+}
+
+export interface ListingRevisionDecisionResult {
+  revision_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  decision: string
+  revision: ListingRevision | null
+  candidate: ListingRevisionCandidate | null
+  parent_version?: number
+  unchanged?: Record<string, unknown>
+  current_revision?: ListingRevision | null
+  current_version?: number
+  manuscript_rewritten: boolean
+  draft_preserved: boolean
+  approved?: boolean
+  listing_approved?: boolean
+  approved_for_export?: boolean
+  history?: ListingRevisionEvent[]
+  guarantees: ListingRevisionGuarantees
+}
+
+export interface ListingRevisionCompareSide {
+  version: number
+  revision_id: string
+  parent_version: number | null
+  source_kind: string
+  source_label: string
+  source_id: string
+  fact_revision: number
+  listing_revision: number
+  created_at: string | null
+}
+
+export interface ListingRevisionCompareField {
+  field: string
+  field_label: string
+  changed: boolean
+  left: {
+    text: string
+    statements: ListingRevisionStatement[]
+    source: ListingRevisionFieldSource | null
+  }
+  right: {
+    text: string
+    statements: ListingRevisionStatement[]
+    source: ListingRevisionFieldSource | null
+  }
+  added: string[]
+  removed: string[]
+}
+
+export interface ListingRevisionCompare {
+  revision_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  left: ListingRevisionCompareSide
+  right: ListingRevisionCompareSide
+  fields: ListingRevisionCompareField[]
+  changed_fields: string[]
+  variants_unchanged: boolean
+  amounts_unchanged: boolean
+  history_read_only: boolean
+  guarantees: ListingRevisionGuarantees
+}
+
+export type ListingRevisionOutcome<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      currentVersion?: number
+      draftPreserved?: boolean
+      currentRevision?: ListingRevision | null
+      violations?: Array<Record<string, unknown>>
+    }
+
+async function revisionWrite<T>(
+  path: string,
+  body: unknown,
+  csrfToken: string,
+): Promise<ListingRevisionOutcome<T>> {
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as T }
+    }
+    // 并发变化或越界：服务端原样回显当前手稿，界面据此保留草稿。
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '编辑操作失败，请重试。',
+      currentVersion:
+        typeof payload?.current_version === 'number' ? payload.current_version : undefined,
+      draftPreserved: payload?.draft_preserved === true,
+      currentRevision: (payload?.current_revision as ListingRevision | undefined) ?? null,
+      violations: (payload?.violations as Array<Record<string, unknown>> | undefined) ?? [],
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+    }
+  }
+}
+
+function revisionsPath(productId: string): string {
+  return `/api/v1/products/${encodeURIComponent(productId)}/listing-revisions`
+}
+
+export async function fetchListingRevisionState(params: {
+  productId: string
+  listingId?: string | null
+  scopeId?: string | null
+  limit?: number | null
+}): Promise<ApiResult<ListingRevisionState>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    listing_id: params.listingId ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<ListingRevisionState>(`${revisionsPath(params.productId)}${query}`)
+}
+
+export async function compareListingRevisions(params: {
+  productId: string
+  leftVersion: number
+  rightVersion: number
+  listingId?: string | null
+  scopeId?: string | null
+}): Promise<ApiResult<ListingRevisionCompare>> {
+  const query = buildQuery({
+    left_version: params.leftVersion,
+    right_version: params.rightVersion,
+    listing_id: params.listingId ?? null,
+    scope_id: params.scopeId ?? null,
+  })
+  return getJson<ListingRevisionCompare>(`${revisionsPath(params.productId)}/compare${query}`)
+}
+
+export async function seedListingRevision(params: {
+  productId: string
+  draftId: string
+  listingId?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ListingRevisionOutcome<ListingRevisionResult>> {
+  return revisionWrite<ListingRevisionResult>(revisionsPath(params.productId), {
+    draft_id: params.draftId,
+    listing_id: params.listingId ?? null,
+    scope_id: params.scopeId ?? null,
+  }, params.csrfToken)
+}
+
+export async function editListingRevision(params: {
+  productId: string
+  expectedVersion: number
+  edits: Array<{ field: string; statements: ListingRevisionStatement[] }>
+  editId?: string | null
+  listingId?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ListingRevisionOutcome<ListingRevisionResult>> {
+  return revisionWrite<ListingRevisionResult>(
+    `${revisionsPath(params.productId)}/edits`,
+    {
+      expected_version: params.expectedVersion,
+      edits: params.edits,
+      edit_id: params.editId ?? null,
+      listing_id: params.listingId ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function requestListingRevisionRegeneration(params: {
+  productId: string
+  field: string
+  style: string
+  expectedVersion: number
+  listingId?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ListingRevisionOutcome<ListingRevisionRegenerationAccepted>> {
+  return revisionWrite<ListingRevisionRegenerationAccepted>(
+    `${revisionsPath(params.productId)}/regenerations`,
+    {
+      field: params.field,
+      style: params.style,
+      expected_version: params.expectedVersion,
+      listing_id: params.listingId ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function fetchListingRevisionCandidate(params: {
+  productId: string
+  candidateId: string
+  scopeId?: string | null
+}): Promise<ApiResult<{ candidate: ListingRevisionCandidate }>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return getJson<{ candidate: ListingRevisionCandidate }>(
+    `${revisionsPath(params.productId)}/regenerations/${encodeURIComponent(params.candidateId)}${query}`,
+  )
+}
+
+export async function runListingRevisionRegeneration(params: {
+  productId: string
+  candidateId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ListingRevisionOutcome<ListingRevisionRegenerationRun>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return revisionWrite<ListingRevisionRegenerationRun>(
+    `${revisionsPath(params.productId)}/regenerations/${encodeURIComponent(params.candidateId)}/run${query}`,
+    {},
+    params.csrfToken,
+  )
+}
+
+export async function decideListingRevisionCandidate(params: {
+  productId: string
+  candidateId: string
+  decision: 'adopt' | 'reject'
+  expectedVersion: number
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ListingRevisionOutcome<ListingRevisionDecisionResult>> {
+  return revisionWrite<ListingRevisionDecisionResult>(
+    `${revisionsPath(params.productId)}/regenerations/${encodeURIComponent(params.candidateId)}/decision`,
+    {
+      decision: params.decision,
+      expected_version: params.expectedVersion,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
