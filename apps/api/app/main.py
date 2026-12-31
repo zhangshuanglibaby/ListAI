@@ -142,6 +142,7 @@ from . import (
     listing_prices,
     listing_revisions,
     listings,
+    local_preview,
     mapping,
     mapping_suggestions,
     model_modes,
@@ -6722,6 +6723,125 @@ def read_claim_reviews_endpoint(product_id: str, request: Request) -> Response:
     if body.get("code") == claim_review.LISTING_NOT_FOUND_CODE:
         return _json(body, 404)
     return _json(body, 200)
+
+
+# --- 本地模拟预览与整款导出预检（任务 31） -----------------------------
+
+EXPORTS_PATH = "/api/v1/exports"
+EXPORTS_PREVIEW_PATH = EXPORTS_PATH + "/preview"
+EXPORTS_SELECTION_PATH = EXPORTS_PATH + "/preview/selection"
+
+
+class ExportPreviewRequest(BaseModel):
+    """多款整款预检的目标；只接受商品、刊登与修订版本标识。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+    targets: list[dict[str, Any]] | None = None
+
+
+class ExportSelectionRequest(BaseModel):
+    """显式选择合格子集并确认无图；不接受任何价格、事实、SKU 或文案字段。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+    targets: list[dict[str, Any]] | None = None
+    preview_id: str | None = None
+    preview_digest: str | None = None
+    selection: list[dict[str, Any]] | None = None
+    ack_no_images: bool | None = None
+
+
+def _local_preview_unavailable() -> Response:
+    LOGGER.error("local preview rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(EXPORTS_PREVIEW_PATH)
+def create_export_preview_endpoint(payload: ExportPreviewRequest, request: Request) -> Response:
+    """多款整款预检：逐款重查批准与全部在册变体，只读，不推进任何状态。
+
+    本端点**不写任何东西**：不落预检记录、不生成文件、不置真任何批准或确认标志。
+    预检标识由目标版本、完整在册集合与排除项确定性推导，因此同一上下文重复预检
+    得到同一个标识；上下文变化后旧标识自然失效。幂等由确定性本身保证，
+    不使用幂等键存储（否则重放会返回过期结论）。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _task_scope(payload.scope_id)
+    try:
+        outcome = local_preview.read_preview(
+            scope_id=scope_value,
+            targets=payload.targets,
+        )
+    except claim_review.ClaimReviewStoreError:
+        return _local_preview_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _local_preview_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _local_preview_unavailable()
+    except listings.ListingStoreError:
+        return _local_preview_unavailable()
+    except product_images.ImageStoreError:
+        return _local_preview_unavailable()
+    except assets.AssetStoreError:
+        return _local_preview_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _json(outcome.body, 200)
+
+
+@app.post(EXPORTS_SELECTION_PATH)
+def verify_export_selection_endpoint(payload: ExportSelectionRequest, request: Request) -> Response:
+    """校验显式选择与无图确认；只读，不生成任何导出文件。
+
+    未选、无合格项、选了被排除的款、漏掉在册变体、未确认无图或预检已过期一律拒绝。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _task_scope(payload.scope_id)
+    try:
+        outcome = local_preview.verify_selection(
+            scope_id=scope_value,
+            targets=payload.targets,
+            preview_id=payload.preview_id or "",
+            preview_digest=payload.preview_digest or "",
+            selection=payload.selection,
+            ack_no_images=payload.ack_no_images,
+        )
+    except claim_review.ClaimReviewStoreError:
+        return _local_preview_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _local_preview_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _local_preview_unavailable()
+    except listings.ListingStoreError:
+        return _local_preview_unavailable()
+    except product_images.ImageStoreError:
+        return _local_preview_unavailable()
+    except assets.AssetStoreError:
+        return _local_preview_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _json(outcome.body, 200)
 
 
 # --- 知识文档、版本与结构化片段（任务 34） -----------------------------
