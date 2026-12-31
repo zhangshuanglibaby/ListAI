@@ -137,6 +137,7 @@ from . import (
     import_confirm,
     imports,
     knowledge,
+    listing_generation,
     listing_prices,
     listings,
     mapping,
@@ -6039,6 +6040,191 @@ def read_human_resume_endpoint(product_id: str, request: Request) -> Response:
         )
     except human_resume.ResumeStoreError:
         LOGGER.error("human resume read rejected: resume storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+# --- 依据已确认事实生成英文刊登稿（任务 28） ---------------------------
+
+LISTING_GENERATION_PATH = PRODUCTS_PATH + "/{product_id}/listing-generation"
+LISTING_GENERATION_DRAFTS_PATH = LISTING_GENERATION_PATH + "/drafts"
+LISTING_GENERATION_IMPACT_PATH = LISTING_GENERATION_PATH + "/impact"
+LISTING_GENERATION_NAMESPACE = "listing-generation:draft"
+LISTING_GENERATION_IMPACT_NAMESPACE = "listing-generation:impact"
+
+
+class ListingGenerationRequest(BaseModel):
+    """生成一份待核验候选版本；不接受任何价格、SKU 或人工决定字段。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    listing_id: str | None = None
+    thread_id: str | None = None
+    style: str | None = None
+    scope_id: str | None = None
+
+
+class ListingGenerationImpactRequest(BaseModel):
+    """标记事实变更影响；供货变动只留痕，不重写任何内容。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    supply_changes: list[dict] | None = None
+    scope_id: str | None = None
+
+
+@app.post(LISTING_GENERATION_DRAFTS_PATH)
+def create_listing_generation_draft_endpoint(
+    product_id: str, payload: ListingGenerationRequest, request: Request
+) -> Response:
+    """依据人工已确认的事实生成英文刊登稿候选版本。
+
+    生成不等于获批：产物是待核验候选版本，``approved`` /
+    ``listing_approved`` / ``approved_for_export`` 恒为假。越界引用或残缺结构
+    不作为可用结果。本端点不确认任何事实，也不改 SKU、价格或人工决定。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{LISTING_GENERATION_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_generation.generate_listing_draft(
+            scope_id=scope_value,
+            product_id=product_id,
+            listing_id=(payload.listing_id or "").strip() or None,
+            thread_id=(payload.thread_id or "").strip() or None,
+            style=(payload.style or "").strip() or listing_generation.STYLE,
+        )
+    except listing_generation.GenerationStoreError:
+        LOGGER.error("listing generation rejected: generation storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("listing generation rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("listing generation rejected: workflow storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except listings.ListingStoreError:
+        LOGGER.error("listing generation rejected: listing storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    LOGGER.info(
+        "listing generation drafted (scope=%s, product=%s, listing=%s, usable=%s)",
+        scope_value,
+        product_id,
+        outcome.body.get("listing_id"),
+        outcome.body.get("usable"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.get(LISTING_GENERATION_DRAFTS_PATH)
+def read_listing_generation_drafts_endpoint(product_id: str, request: Request) -> Response:
+    """读取候选版本、逐条引用与完整历史；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    listing_id = (request.query_params.get("listing_id") or "").strip() or None
+    limit = request.query_params.get("limit")
+    try:
+        body = listing_generation.read_generation_state(
+            scope_id=scope_value,
+            product_id=product_id,
+            listing_id=listing_id,
+            limit=int(limit) if limit else listing_generation.DEFAULT_HISTORY_LIMIT,
+        )
+    except listing_generation.GenerationStoreError:
+        LOGGER.error("listing generation read rejected: generation storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+@app.post(LISTING_GENERATION_IMPACT_PATH)
+def create_listing_generation_impact_endpoint(
+    product_id: str, payload: ListingGenerationImpactRequest, request: Request
+) -> Response:
+    """标出受影响的刊登与字段：旧稿原样保留并标记待更新，内容不重写。
+
+    纯供货变动只留痕，不触碰任何草稿内容，也不改变草稿状态。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{LISTING_GENERATION_IMPACT_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_generation.mark_impacts(
+            scope_id=scope_value,
+            product_id=product_id,
+            supply_changes=payload.supply_changes,
+        )
+    except listing_generation.GenerationStoreError:
+        LOGGER.error("listing generation impact rejected: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("listing generation impact rejected: review storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.get(LISTING_GENERATION_IMPACT_PATH)
+def read_listing_generation_impact_endpoint(product_id: str, request: Request) -> Response:
+    """读取受影响标记；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    listing_id = (request.query_params.get("listing_id") or "").strip() or None
+    try:
+        body = listing_generation.read_impact_state(
+            scope_id=scope_value,
+            product_id=product_id,
+            listing_id=listing_id,
+        )
+    except listing_generation.GenerationStoreError:
+        LOGGER.error("listing generation impact read rejected: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except evidence_review.ReviewStoreError:
+        LOGGER.error("listing generation impact read rejected: review storage unavailable")
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
     except (TypeError, ValueError):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
