@@ -128,6 +128,7 @@ from . import (
     assets,
     attributes,
     cited_answers,
+    claim_review,
     conflict_analysis,
     demo_samples,
     evidence_review,
@@ -6597,6 +6598,130 @@ def decide_listing_revision_candidate_endpoint(
     if not outcome.succeeded:
         return _json(outcome.body, outcome.status_code)
     return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+# --- 核验商品声明并审批指定刊登版本（任务 30） -------------------------
+
+CLAIM_REVIEWS_PATH = PRODUCTS_PATH + "/{product_id}/claim-reviews"
+CLAIM_REVIEWS_NAMESPACE = "claim-reviews:decision"
+
+
+class ClaimReviewDecisionRequest(BaseModel):
+    """对指定修订版本提交、退回或批准；不接受任何事实、价格、SKU 或文案字段。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    decision: str | None = None
+    expected_version: int | None = None
+    revision_id: str | None = None
+    revision_version: int | None = None
+    listing_id: str | None = None
+    scope_id: str | None = None
+    reason: str | None = None
+    warning_reasons: dict[str, str] | None = None
+    score: int | None = None
+
+
+def _claim_review_unavailable() -> Response:
+    LOGGER.error("claim review rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(CLAIM_REVIEWS_PATH)
+def create_claim_review_endpoint(
+    product_id: str, payload: ClaimReviewDecisionRequest, request: Request
+) -> Response:
+    """人工 admin 对指定修订版本提交、退回或批准。
+
+    这是**唯一**能置真 ``approved`` 的端点：必须同时通过 admin 会话、来源校验、
+    CSRF 与幂等键。阻断项存在、必检未通过、警告缺理由或上下文不是当前时，
+    服务层零写入拒绝，不依赖前端禁用按钮。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{CLAIM_REVIEWS_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = claim_review.record_decision(
+            scope_id=scope_value,
+            product_id=product_id,
+            decision=payload.decision or "",
+            idempotency_key=idem_key,
+            actor="admin",
+            expected_version=payload.expected_version,
+            revision_id=(payload.revision_id or "").strip() or None,
+            revision_version=payload.revision_version,
+            listing_id=(payload.listing_id or "").strip() or None,
+            reason=payload.reason,
+            warning_reasons=payload.warning_reasons,
+            score=payload.score,
+        )
+    except claim_review.ClaimReviewStoreError:
+        return _claim_review_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _claim_review_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _claim_review_unavailable()
+    except listings.ListingStoreError:
+        return _claim_review_unavailable()
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.get(CLAIM_REVIEWS_PATH)
+def read_claim_reviews_endpoint(product_id: str, request: Request) -> Response:
+    """读取指定修订的核验结论、全部审批记录与列表状态；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    listing_id = (request.query_params.get("listing_id") or "").strip() or None
+    revision_id = (request.query_params.get("revision_id") or "").strip() or None
+    limit = request.query_params.get("limit")
+    try:
+        revision_version_raw = request.query_params.get("revision_version")
+        revision_version = int(revision_version_raw) if revision_version_raw else None
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        body = claim_review.read_review_state(
+            scope_id=scope_value,
+            product_id=product_id,
+            revision_id=revision_id,
+            revision_version=revision_version,
+            listing_id=listing_id,
+            limit=int(limit) if limit else claim_review.DEFAULT_HISTORY_LIMIT,
+        )
+    except claim_review.ClaimReviewStoreError:
+        return _claim_review_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _claim_review_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _claim_review_unavailable()
+    except listings.ListingStoreError:
+        return _claim_review_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if body.get("code") == claim_review.LISTING_NOT_FOUND_CODE:
+        return _json(body, 404)
+    return _json(body, 200)
 
 
 # --- 知识文档、版本与结构化片段（任务 34） -----------------------------
