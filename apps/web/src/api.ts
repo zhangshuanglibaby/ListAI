@@ -4181,3 +4181,184 @@ export async function submitEvidenceReviewObservation(params: {
     params.csrfToken,
   )
 }
+
+// --- #23 人工等待后安全恢复原工作流 -------------------------------------
+
+export interface HumanResumeGuarantees {
+  auto_confirm: boolean
+  human_only: boolean
+  machine_may_confirm: boolean
+  may_overwrite_human_results: boolean
+  resumes_original_thread: boolean
+  restarts_only_unfinished_work: boolean
+  single_effective_continuation: boolean
+  releases_lease_while_waiting: boolean
+  wait_node_is_pure_interrupt: boolean
+  claims_single_billing: boolean
+}
+
+export interface HumanResumeWait {
+  wait_id: string
+  scope_id: string
+  product_id: string
+  task_id: string
+  thread_id: string
+  input_generation: number
+  input_version: string
+  checkpoint_id: string
+  status: string
+  status_label: string
+  waiting_reason: string | null
+  lease_owner: string | null
+  lease_until: string | null
+  slot_released: boolean
+  released_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface HumanResumeRequestRecord {
+  request_id: string
+  scope_id: string
+  product_id: string
+  task_id: string
+  thread_id: string
+  input_generation: number
+  decision_id: string
+  resume_key: string
+  status: string
+  status_label: string
+  outcome_code: string | null
+  detail: Record<string, unknown>
+  enqueued_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface HumanResumeEvent {
+  event_id: string
+  scope_id: string
+  product_id: string
+  task_id: string
+  thread_id: string
+  wait_id: string | null
+  request_id: string | null
+  kind: string
+  detail: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface HumanResumePending {
+  blocking_open: number
+  waiting: number
+  pending_observations: number
+  facts_needing_recheck: number
+  blocking_issue_keys: string[]
+  waiting_issue_keys: string[]
+  ready: boolean
+}
+
+export interface HumanResumeResult {
+  resume_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  task_id: string
+  thread_id: string
+  wait: HumanResumeWait | null
+  request: HumanResumeRequestRecord | null
+  history: HumanResumeEvent[]
+  guarantees: HumanResumeGuarantees
+  rerun?: boolean
+  interrupted?: boolean
+  resumed?: boolean
+  rejected?: boolean
+  replayed?: boolean
+  coordinated?: boolean
+  still_waiting?: boolean
+  retryable?: boolean
+  side_effects?: string[]
+  writes?: number
+  pending?: HumanResumePending
+  code?: string | null
+  message?: string
+  recheck_required?: boolean
+  overwrites_human_results?: boolean
+}
+
+export interface HumanResumeState {
+  resume_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  task_id: string | null
+  waits: HumanResumeWait[]
+  requests: HumanResumeRequestRecord[]
+  history: HumanResumeEvent[]
+  history_truncated: boolean
+  guarantees: HumanResumeGuarantees
+}
+
+export async function fetchHumanResumeState(params: {
+  productId: string
+  taskId?: string | null
+  scopeId?: string | null
+  limit?: number | null
+}): Promise<ApiResult<HumanResumeState>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    task_id: params.taskId ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<HumanResumeState>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/human-resume${query}`,
+  )
+}
+
+export async function holdForHumanResume(params: {
+  productId: string
+  taskId: string
+  threadId: string
+  checkpointId: string
+  waitingReason: string
+  leaseOwner?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<HumanResumeResult>> {
+  return reviewWrite<HumanResumeResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/human-resume/waits`,
+    {
+      task_id: params.taskId,
+      thread_id: params.threadId,
+      checkpoint_id: params.checkpointId,
+      waiting_reason: params.waitingReason,
+      lease_owner: params.leaseOwner ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function coordinateHumanResume(params: {
+  productId: string
+  taskId: string
+  threadId: string
+  decisionId: string
+  currentInputVersion?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<HumanResumeResult>> {
+  return reviewWrite<HumanResumeResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/human-resume`,
+    {
+      task_id: params.taskId,
+      thread_id: params.threadId,
+      decision_id: params.decisionId,
+      current_input_version: params.currentInputVersion ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
