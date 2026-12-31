@@ -5104,3 +5104,341 @@ export async function decideListingRevisionCandidate(params: {
     params.csrfToken,
   )
 }
+
+// --- 核验商品声明并审批指定刊登版本（任务 30） -------------------------
+
+export interface ClaimReviewRule {
+  rule: string
+  source: string
+  source_kind: string
+  version: string
+  declared_level: string
+  declared_level_label: string
+  summary: string
+  applies_to: string
+  remedy: string
+}
+
+export interface ClaimReviewGuarantees {
+  auto_confirm: boolean
+  auto_approve: boolean
+  human_only: boolean
+  machine_may_confirm: boolean
+  machine_may_approve: boolean
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  approval_requires_admin_session: boolean
+  approval_requires_origin_and_csrf: boolean
+  approval_requires_idempotency_key: boolean
+  blocking_cannot_be_bypassed: boolean
+  backend_refuses_blocked_approval: boolean
+  score_cannot_clear_blocking: boolean
+  score_effect: string
+  warnings_require_reason: boolean
+  approval_binds_facts_listing_rules_and_variants: boolean
+  review_current_blocks_stale_approval: boolean
+  records_append_only: boolean
+  old_reviews_kept: boolean
+  may_confirm_facts: boolean
+  may_change_price: boolean
+  may_change_sku: boolean
+  may_change_copy: boolean
+  media_quality_applicable: boolean
+}
+
+export interface ClaimReviewFinding {
+  finding_id: string
+  field: string
+  field_label: string
+  position: number
+  text: string
+  fact_ids: string[]
+  classification: string
+  classification_label: string
+  rule: string
+  rule_source: string
+  rule_version: string
+  level: string
+  level_label: string
+  kind: string
+  reason: string
+  tokens: string[]
+}
+
+export interface ClaimReviewCheckItem {
+  sku_id?: string
+  reason?: string
+  kind?: string
+  field?: string
+  position?: number
+  tokens?: string[]
+  classification?: string
+  fact_ids?: string[]
+  field_code?: string
+  missing_sku_ids?: string[]
+  sku_ids?: string[]
+  reviewed_version?: number
+  current_version?: number | null
+  reviewed_fact_revision?: number
+  current_fact_revision?: number
+  reviewed_listing_revision?: number
+  current_listing_revision?: number
+  code?: string
+  message?: string
+}
+
+export interface ClaimReviewCheck {
+  check: string
+  label: string
+  required: boolean
+  passed: boolean
+  rule: string
+  rule_source: string
+  rule_version: string
+  detail: string
+  items: ClaimReviewCheckItem[]
+}
+
+export interface ClaimReviewContext {
+  fact_revision: number
+  listing_revision: number
+  rule_set_version: string
+  rule_set_digest: string
+  variant_set_digest: string
+  price_digest: string
+  content_digest: string
+  context_digest: string
+  variant_sku_ids: string[]
+}
+
+export interface ClaimReviewVerification {
+  scope_id: string
+  product_id: string
+  listing_id: string
+  revision: ListingRevision
+  current_version: number | null
+  context: ClaimReviewContext
+  checks: ClaimReviewCheck[]
+  findings: ClaimReviewFinding[]
+  blocking: ClaimReviewFinding[]
+  warnings: ClaimReviewFinding[]
+  advisories: ClaimReviewFinding[]
+  blocking_count: number
+  warning_count: number
+  advisory_count: number
+  required_checks: string[]
+  required_checks_passed: boolean
+  failed_checks: string[]
+  score: number
+  score_effect: string
+  score_cannot_clear_blocking: boolean
+}
+
+export interface ClaimReviewRecord {
+  review_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  revision_id: string
+  revision_version: number
+  decision: string
+  decision_label: string
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  reason: string | null
+  actor: string
+  idempotency_key: string
+  fact_revision: number
+  listing_revision: number
+  rule_set_version: string
+  rule_set_digest: string
+  variant_set_digest: string
+  price_digest: string
+  content_digest: string
+  context_digest: string
+  checks: ClaimReviewCheck[]
+  findings: ClaimReviewFinding[]
+  warning_reasons: Record<string, string>
+  blocking_count: number
+  warning_count: number
+  advisory_count: number
+  score: number
+  submitted_score: number | null
+  read_only: boolean
+  created_at: string | null
+}
+
+export interface ClaimReviewApprovalCurrency {
+  rule: string
+  rule_source: string
+  rule_version: string
+  current: boolean
+  drift: Array<{ dimension: string; reason: string }>
+  drift_dimensions: string[]
+}
+
+export interface ClaimReviewQueueItem {
+  revision_id: string
+  version: number
+  listing_id: string
+  state: string
+  state_label: string
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  last_review: ClaimReviewRecord | null
+  approval_currency: ClaimReviewApprovalCurrency | null
+}
+
+export interface ClaimReviewQueue {
+  items: ClaimReviewQueueItem[]
+  needs_update: ClaimReviewQueueItem[]
+  pending_review: ClaimReviewQueueItem[]
+  eligible: ClaimReviewQueueItem[]
+  state_labels: Record<string, string>
+}
+
+export interface ClaimReviewState {
+  review_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  rule_set_version: string
+  rule_set_digest: string
+  rules: ClaimReviewRule[]
+  review: ClaimReviewVerification | null
+  records: ClaimReviewRecord[]
+  records_truncated: boolean
+  records_append_only: boolean
+  queue: ClaimReviewQueue
+  guarantees: ClaimReviewGuarantees
+}
+
+export interface ClaimReviewDecisionResult {
+  record: ClaimReviewRecord
+  review?: ClaimReviewVerification
+  replayed: boolean
+  writes: number
+  guarantees: ClaimReviewGuarantees
+}
+
+export type ClaimReviewOutcome<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      review?: ClaimReviewVerification | null
+      blocking?: ClaimReviewFinding[]
+      failedChecks?: string[]
+      missingWarningReasons?: string[]
+      scoreIgnored?: boolean
+    }
+
+async function claimReviewWrite<T>(
+  path: string,
+  body: unknown,
+  csrfToken: string,
+): Promise<ClaimReviewOutcome<T>> {
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as T }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '审批操作失败，请重试。',
+      review: (payload?.review as ClaimReviewVerification | undefined) ?? null,
+      blocking: (payload?.blocking as ClaimReviewFinding[] | undefined) ?? [],
+      failedChecks: (payload?.failed_checks as string[] | undefined) ?? [],
+      missingWarningReasons: (payload?.missing_warning_reasons as string[] | undefined) ?? [],
+      scoreIgnored: payload?.score_ignored === true,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+    }
+  }
+}
+
+function claimReviewsPath(productId: string): string {
+  return `/api/v1/products/${encodeURIComponent(productId)}/claim-reviews`
+}
+
+export async function fetchClaimReviewState(params: {
+  productId: string
+  revisionVersion?: number | null
+  revisionId?: string | null
+  listingId?: string | null
+  scopeId?: string | null
+  limit?: number | null
+}): Promise<ApiResult<ClaimReviewState>> {
+  const query = buildQuery({
+    revision_version: params.revisionVersion ?? null,
+    revision_id: params.revisionId ?? null,
+    listing_id: params.listingId ?? null,
+    scope_id: params.scopeId ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<ClaimReviewState>(`${claimReviewsPath(params.productId)}${query}`)
+}
+
+export async function submitClaimReviewDecision(params: {
+  productId: string
+  decision: 'submit' | 'return' | 'approve'
+  expectedVersion: number
+  revisionVersion?: number | null
+  revisionId?: string | null
+  listingId?: string | null
+  scopeId?: string | null
+  reason?: string | null
+  warningReasons?: Record<string, string> | null
+  score?: number | null
+  csrfToken: string
+}): Promise<ClaimReviewOutcome<ClaimReviewDecisionResult>> {
+  return claimReviewWrite<ClaimReviewDecisionResult>(
+    claimReviewsPath(params.productId),
+    {
+      decision: params.decision,
+      expected_version: params.expectedVersion,
+      revision_version: params.revisionVersion ?? null,
+      revision_id: params.revisionId ?? null,
+      listing_id: params.listingId ?? null,
+      scope_id: params.scopeId ?? null,
+      reason: params.reason ?? null,
+      warning_reasons: params.warningReasons ?? null,
+      score: params.score ?? null,
+    },
+    params.csrfToken,
+  )
+}
