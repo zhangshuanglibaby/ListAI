@@ -4362,3 +4362,255 @@ export async function coordinateHumanResume(params: {
     params.csrfToken,
   )
 }
+
+// --- #28 依据已确认事实生成英文刊登稿 -----------------------------------
+
+export interface ListingGenerationGuarantees {
+  auto_confirm: boolean
+  auto_approve: boolean
+  human_only: boolean
+  machine_may_confirm: boolean
+  machine_may_approve: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  result_is_candidate: boolean
+  may_change_sku: boolean
+  may_change_price: boolean
+  may_overwrite_human_decisions: boolean
+  passes_purchase_quote: boolean
+  passes_unverified_claims: boolean
+  out_of_scope_citation_is_usable: boolean
+  incomplete_structure_is_usable: boolean
+  overwrites_newer_values: boolean
+  scope_expansion: string
+}
+
+export interface ListingGenerationCitation {
+  citation_id: string
+  draft_id: string
+  listing_id: string
+  field: string
+  position: number
+  statement: string
+  applies_to_kind: string
+  applies_to_sku_ids: string[]
+  fact_id: string
+  fact_revision: number
+  attribute: string
+  caliber: string
+  scope: string
+  scope_key: string
+  applicable_sku_ids: string[]
+  value: string
+  unit: string | null
+  created_at: string | null
+}
+
+export interface ListingGenerationContent {
+  title: string
+  body: string
+  bullets: string[]
+}
+
+export interface ListingGenerationDraft {
+  draft_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  version: number
+  status: string
+  status_label: string
+  usable: boolean
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  mode: string
+  market: string
+  language: string
+  style: string
+  prompt_template_version: string
+  output_contract_version: string
+  attribute_template_version: string
+  input_version: string | null
+  fact_revision: number
+  listing_revision: number
+  input_digest: string
+  generation_input: Record<string, unknown>
+  content: ListingGenerationContent
+  violations: Array<Record<string, unknown>>
+  rejected_reason: string | null
+  created_at: string | null
+  updated_at: string | null
+  citations?: ListingGenerationCitation[]
+}
+
+export interface ListingGenerationExcludedFact {
+  fact_id: string
+  revision: number
+  attribute: string
+  caliber: string
+  scope: string
+  scope_key: string
+  applicable_sku_ids: string[]
+  value: string
+  unit: string | null
+  reason: string
+}
+
+export interface ListingGenerationResult {
+  generation_version: string
+  capability: string
+  mode: string
+  model: string | null
+  display_name: string | null
+  scope_id: string
+  product_id: string
+  listing_id: string
+  draft: ListingGenerationDraft | null
+  citations: ListingGenerationCitation[]
+  excluded_facts: ListingGenerationExcludedFact[]
+  violations: Array<Record<string, unknown>>
+  usable: boolean
+  approved: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  history: ListingGenerationEvent[]
+  guarantees: ListingGenerationGuarantees
+}
+
+export interface ListingGenerationEvent {
+  event_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string | null
+  draft_id: string | null
+  kind: string
+  detail: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface ListingGenerationState {
+  generation_version: string
+  capability: string
+  mode: string
+  model: string | null
+  display_name: string | null
+  scope_id: string
+  product_id: string
+  listing_id: string | null
+  drafts: ListingGenerationDraft[]
+  current_draft: ListingGenerationDraft | null
+  history: ListingGenerationEvent[]
+  history_truncated: boolean
+  guarantees: ListingGenerationGuarantees
+}
+
+export interface ListingGenerationImpact {
+  impact_id: string
+  scope_id: string
+  product_id: string
+  listing_id: string
+  draft_id: string
+  field: string
+  fact_id: string
+  fact_revision: number
+  attribute: string
+  caliber: string
+  scope_key: string
+  source_kind: string
+  source_id: string
+  reason: string
+  status: string
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ListingGenerationAffectedListing {
+  listing_id: string
+  affected_fields: string[]
+  draft_ids?: string[]
+  status?: string
+  content_rewritten: boolean
+}
+
+export interface ListingGenerationImpactResult {
+  generation_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  affected_listings: ListingGenerationAffectedListing[]
+  impacts: ListingGenerationImpact[]
+  drafts?: ListingGenerationDraft[]
+  supply_changes?: Array<Record<string, unknown>>
+  supply_content_rewritten: boolean
+  content_rewritten?: boolean
+  pending_fact_ids?: string[]
+  guarantees: ListingGenerationGuarantees
+}
+
+export async function fetchListingGenerationState(params: {
+  productId: string
+  listingId?: string | null
+  scopeId?: string | null
+  limit?: number | null
+}): Promise<ApiResult<ListingGenerationState>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    listing_id: params.listingId ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<ListingGenerationState>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/listing-generation/drafts${query}`,
+  )
+}
+
+export async function generateListingDraft(params: {
+  productId: string
+  listingId?: string | null
+  threadId?: string | null
+  style?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<ListingGenerationResult>> {
+  return reviewWrite<ListingGenerationResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/listing-generation/drafts`,
+    {
+      listing_id: params.listingId ?? null,
+      thread_id: params.threadId ?? null,
+      style: params.style ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function fetchListingGenerationImpact(params: {
+  productId: string
+  listingId?: string | null
+  scopeId?: string | null
+}): Promise<ApiResult<ListingGenerationImpactResult>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    listing_id: params.listingId ?? null,
+  })
+  return getJson<ListingGenerationImpactResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/listing-generation/impact${query}`,
+  )
+}
+
+export async function markListingGenerationImpact(params: {
+  productId: string
+  supplyChanges?: Array<Record<string, unknown>> | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<ListingGenerationImpactResult>> {
+  return reviewWrite<ListingGenerationImpactResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/listing-generation/impact`,
+    {
+      supply_changes: params.supplyChanges ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}

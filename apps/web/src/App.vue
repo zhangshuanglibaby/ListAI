@@ -16,6 +16,7 @@ import ConflictAnalysisPanel from './ConflictAnalysisPanel.vue'
 import UnderstandingWorkflowPanel from './UnderstandingWorkflowPanel.vue'
 import EvidenceReviewPanel from './EvidenceReviewPanel.vue'
 import HumanResumePanel from './HumanResumePanel.vue'
+import ListingGenerationPanel from './ListingGenerationPanel.vue'
 import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel.vue'
 import KnowledgeRetrievalPanel from './KnowledgeRetrievalPanel.vue'
 import {
@@ -1881,6 +1882,13 @@ onMounted(() => {
               />
 
               <HumanResumePanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+                :skus="skuItems"
+              />
+
+              <ListingGenerationPanel
                 :product-id="productDetail.product_id"
                 :scope-id="productScopeId"
                 :csrf-token="session?.csrf_token ?? ''"
