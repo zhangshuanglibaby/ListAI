@@ -139,6 +139,7 @@ from . import (
     knowledge,
     listing_generation,
     listing_prices,
+    listing_revisions,
     listings,
     mapping,
     mapping_suggestions,
@@ -6229,6 +6230,373 @@ def read_listing_generation_impact_endpoint(product_id: str, request: Request) -
     except (TypeError, ValueError):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     return _json(body, 200)
+
+
+# --- 逐字段编辑、重生成与比较版本（任务 29） -------------------------
+
+LISTING_REVISIONS_PATH = PRODUCTS_PATH + "/{product_id}/listing-revisions"
+LISTING_REVISIONS_EDITS_PATH = LISTING_REVISIONS_PATH + "/edits"
+LISTING_REVISIONS_COMPARE_PATH = LISTING_REVISIONS_PATH + "/compare"
+LISTING_REVISIONS_REGENERATIONS_PATH = LISTING_REVISIONS_PATH + "/regenerations"
+LISTING_REVISIONS_CANDIDATE_PATH = LISTING_REVISIONS_REGENERATIONS_PATH + "/{candidate_id}"
+LISTING_REVISIONS_RUN_PATH = LISTING_REVISIONS_CANDIDATE_PATH + "/run"
+LISTING_REVISIONS_DECISION_PATH = LISTING_REVISIONS_CANDIDATE_PATH + "/decision"
+LISTING_REVISIONS_SEED_NAMESPACE = "listing-revisions:seed"
+LISTING_REVISIONS_EDIT_NAMESPACE = "listing-revisions:edit"
+LISTING_REVISIONS_REGENERATION_NAMESPACE = "listing-revisions:regeneration"
+LISTING_REVISIONS_RUN_NAMESPACE = "listing-revisions:regeneration-run"
+LISTING_REVISIONS_DECISION_NAMESPACE = "listing-revisions:regeneration-decision"
+
+
+class ListingRevisionSeedRequest(BaseModel):
+    """从 #28 的待核验候选版本建立第一版手稿；不接受任何价格、SKU 或事实字段。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    draft_id: str | None = None
+    listing_id: str | None = None
+    scope_id: str | None = None
+
+
+class ListingRevisionEditRequest(BaseModel):
+    """逐字段人工编辑；每条句子必须自带引用的事实与适用范围。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    expected_version: int | None = None
+    edits: list[dict] | None = None
+    edit_id: str | None = None
+    listing_id: str | None = None
+    scope_id: str | None = None
+
+
+class ListingRevisionRegenerationRequest(BaseModel):
+    """明确字段与风格后异步受理；不自动采纳。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    field: str | None = None
+    style: str | None = None
+    expected_version: int | None = None
+    listing_id: str | None = None
+    scope_id: str | None = None
+
+
+class ListingRevisionDecisionRequest(BaseModel):
+    """采纳或拒绝候选；采纳只更新指定字段并产生新修订。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    decision: str | None = None
+    expected_version: int | None = None
+    scope_id: str | None = None
+
+
+def _listing_revision_unavailable() -> Response:
+    LOGGER.error("listing revision rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(LISTING_REVISIONS_PATH)
+def create_listing_revision_endpoint(
+    product_id: str, payload: ListingRevisionSeedRequest, request: Request
+) -> Response:
+    """从待核验候选版本建立第一版手稿；编辑不等于批准，历史修订只读。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{LISTING_REVISIONS_SEED_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_revisions.create_seed_revision(
+            scope_id=scope_value,
+            product_id=product_id,
+            draft_id=(payload.draft_id or "").strip() or None,
+            listing_id=(payload.listing_id or "").strip() or None,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except listing_generation.GenerationStoreError:
+        return _listing_revision_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _listing_revision_unavailable()
+    except listings.ListingStoreError:
+        return _listing_revision_unavailable()
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.post(LISTING_REVISIONS_EDITS_PATH)
+def create_listing_revision_edit_endpoint(
+    product_id: str, payload: ListingRevisionEditRequest, request: Request
+) -> Response:
+    """人工改写指定字段并产生新修订；未选字段、变体与金额保持原值。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{LISTING_REVISIONS_EDIT_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_revisions.apply_manual_edit(
+            scope_id=scope_value,
+            product_id=product_id,
+            expected_version=payload.expected_version,
+            edits=payload.edits,
+            edit_id=(payload.edit_id or "").strip() or None,
+            listing_id=(payload.listing_id or "").strip() or None,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _listing_revision_unavailable()
+    except listings.ListingStoreError:
+        return _listing_revision_unavailable()
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.get(LISTING_REVISIONS_PATH)
+def read_listing_revisions_endpoint(product_id: str, request: Request) -> Response:
+    """读取全部修订、候选与完整历史；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    listing_id = (request.query_params.get("listing_id") or "").strip() or None
+    limit = request.query_params.get("limit")
+    try:
+        body = listing_revisions.read_revision_state(
+            scope_id=scope_value,
+            product_id=product_id,
+            listing_id=listing_id,
+            limit=int(limit) if limit else listing_revisions.DEFAULT_HISTORY_LIMIT,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+@app.get(LISTING_REVISIONS_COMPARE_PATH)
+def compare_listing_revisions_endpoint(product_id: str, request: Request) -> Response:
+    """逐字段比较两个修订：内容、来源、事实版本、时间，以及变体与金额是否保持原值。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    listing_id = (request.query_params.get("listing_id") or "").strip() or None
+    try:
+        left = int(request.query_params.get("left_version") or 0)
+        right = int(request.query_params.get("right_version") or 0)
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        body = listing_revisions.compare_revisions(
+            scope_id=scope_value,
+            product_id=product_id,
+            left_version=left,
+            right_version=right,
+            listing_id=listing_id,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if "code" in body and body.get("code") == listing_revisions.REVISION_NOT_FOUND_CODE:
+        return _json(body, 404)
+    return _json(body, 200)
+
+
+@app.post(LISTING_REVISIONS_REGENERATIONS_PATH)
+def create_listing_revision_regeneration_endpoint(
+    product_id: str, payload: ListingRevisionRegenerationRequest, request: Request
+) -> Response:
+    """明确字段与风格后异步受理：只落队列行，不产生候选内容，不自动采纳。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{LISTING_REVISIONS_REGENERATION_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_revisions.request_regeneration(
+            scope_id=scope_value,
+            product_id=product_id,
+            field=payload.field,
+            style=payload.style,
+            expected_version=payload.expected_version,
+            listing_id=(payload.listing_id or "").strip() or None,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except listings.ListingStoreError:
+        return _listing_revision_unavailable()
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.get(LISTING_REVISIONS_CANDIDATE_PATH)
+def read_listing_revision_candidate_endpoint(
+    product_id: str, candidate_id: str, request: Request
+) -> Response:
+    """读取单条重生成候选：只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    try:
+        body = listing_revisions.read_candidate_state(
+            scope_id=scope_value,
+            product_id=product_id,
+            candidate_id=candidate_id,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if body.get("code") == listing_revisions.CANDIDATE_NOT_FOUND_CODE:
+        return _json(body, 404)
+    return _json(body, 200)
+
+
+@app.post(LISTING_REVISIONS_RUN_PATH)
+def run_listing_revision_regeneration_endpoint(
+    product_id: str, candidate_id: str, request: Request
+) -> Response:
+    """本地确定性回放执行队列行：只产出候选差异，手稿不被改写。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    namespace = (
+        f"{LISTING_REVISIONS_RUN_NAMESPACE}:{scope_value}:{product_id}:{candidate_id}"
+    )
+    fingerprint = _fingerprint(namespace, {"candidate_id": candidate_id})
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_revisions.run_regeneration(
+            scope_id=scope_value,
+            product_id=product_id,
+            candidate_id=candidate_id,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except listing_generation.GenerationStoreError:
+        return _listing_revision_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _listing_revision_unavailable()
+    except listings.ListingStoreError:
+        return _listing_revision_unavailable()
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.post(LISTING_REVISIONS_DECISION_PATH)
+def decide_listing_revision_candidate_endpoint(
+    product_id: str, candidate_id: str, payload: ListingRevisionDecisionRequest, request: Request
+) -> Response:
+    """采纳只更新指定字段并产生新修订；拒绝不产生任何修订。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = (
+        f"{LISTING_REVISIONS_DECISION_NAMESPACE}:{scope_value}:{product_id}:{candidate_id}"
+    )
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = listing_revisions.decide_candidate(
+            scope_id=scope_value,
+            product_id=product_id,
+            candidate_id=candidate_id,
+            decision=payload.decision,
+            expected_version=payload.expected_version,
+        )
+    except listing_revisions.RevisionStoreError:
+        return _listing_revision_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _listing_revision_unavailable()
+    except listings.ListingStoreError:
+        return _listing_revision_unavailable()
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
 
 
 # --- 知识文档、版本与结构化片段（任务 34） -----------------------------
