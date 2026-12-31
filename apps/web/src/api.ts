@@ -5792,3 +5792,213 @@ export async function requestLocalPreviewSelection(params: {
     params.csrfToken,
   )
 }
+
+// --- 按冻结清单生成私有无图草稿 CSV（任务 32） ---------------------------
+
+export interface DraftCsvIncluded {
+  product_id: string
+  listing_id: string
+  revision_id: string | null
+  revision_version: number | null
+  handle: string
+  sku_ids: string[]
+  option_names: string[]
+  row_count: number
+  first_row: number
+}
+
+export interface DraftCsvNotice {
+  local_simulation: string
+  images: string
+  no_image_ack_label: string
+  local_check: string
+  no_download: string
+  status_label: string
+  final_status_label: string
+  final_status_note: string
+}
+
+export interface DraftCsvExport {
+  export_version: string
+  capability: string
+  mode: string
+  export_id: string
+  scope_id: string
+  actor: string
+  status: string
+  status_label: string
+  notices: DraftCsvNotice
+  preview_id: string
+  preview_digest: string
+  selection_digest: string
+  template: {
+    version: string
+    columns: string[]
+    max_option_groups: number
+    status_value: string
+    published_on_online_store: boolean
+    encoding: string
+  }
+  included: DraftCsvIncluded[]
+  excluded: Record<string, unknown>[]
+  counts: {
+    products: number
+    skus: number
+    rows: number
+    excluded_products: number
+  }
+  file: {
+    written: boolean
+    digest: string
+    size_bytes: number
+    row_count: number
+    encoding: string
+    local_private_volume: boolean
+    readback_verified: boolean
+    download_available: boolean
+  }
+  no_image_confirmation: {
+    acknowledged: boolean
+    label: string
+    notice: string
+    csv_contains_images: boolean
+    exported_image_columns: string[]
+  }
+  approved_for_export: boolean
+  readback_verified: boolean
+  download_available: boolean
+  final_status_reached: boolean
+  created_at: string | null
+  replayed?: boolean
+  message?: string
+  guarantees: Record<string, unknown>
+}
+
+export interface DraftCsvExportList {
+  export_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  items: DraftCsvExport[]
+  next_cursor: string | null
+  notices: DraftCsvNotice
+  guarantees: Record<string, unknown>
+}
+
+export type DraftCsvOutcome<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      body: Record<string, unknown> | null
+    }
+
+async function draftCsvRequest<T>(
+  path: string,
+  method: 'GET' | 'POST',
+  body: unknown,
+  csrfToken: string,
+  idempotencyKey?: string,
+): Promise<DraftCsvOutcome<T>> {
+  try {
+    const headers: Record<string, string> = { accept: 'application/json' }
+    if (method === 'POST') {
+      headers['content-type'] = 'application/json'
+      headers['X-CSRF-Token'] = csrfToken
+      if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey
+    }
+    const response = await fetch(path, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: method === 'POST' ? JSON.stringify(body) : undefined,
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as T }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '导出失败，请重新预检后重试。',
+      body: payload,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      body: null,
+    }
+  }
+}
+
+export async function requestDraftCsvExport(params: {
+  targets: LocalPreviewTarget[]
+  previewId: string
+  previewDigest: string
+  selection: { product_id: string; sku_ids: string[] }[]
+  ackNoImages: boolean
+  idempotencyKey: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<DraftCsvOutcome<DraftCsvExport>> {
+  return draftCsvRequest<DraftCsvExport>(
+    '/api/v1/exports',
+    'POST',
+    {
+      scope_id: params.scopeId ?? null,
+      targets: params.targets,
+      preview_id: params.previewId,
+      preview_digest: params.previewDigest,
+      selection: params.selection,
+      ack_no_images: params.ackNoImages,
+    },
+    params.csrfToken,
+    params.idempotencyKey,
+  )
+}
+
+export async function fetchDraftCsvExports(params: {
+  scopeId?: string | null
+  limit?: number
+}): Promise<DraftCsvOutcome<DraftCsvExportList>> {
+  const query = new URLSearchParams()
+  if (params.scopeId) query.set('scope_id', params.scopeId)
+  if (params.limit) query.set('limit', String(params.limit))
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return draftCsvRequest<DraftCsvExportList>(
+    `/api/v1/exports${suffix}`,
+    'GET',
+    null,
+    '',
+  )
+}
+
+export async function fetchDraftCsvExport(params: {
+  exportId: string
+  scopeId?: string | null
+}): Promise<DraftCsvOutcome<DraftCsvExport>> {
+  const query = new URLSearchParams()
+  if (params.scopeId) query.set('scope_id', params.scopeId)
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  return draftCsvRequest<DraftCsvExport>(
+    `/api/v1/exports/${encodeURIComponent(params.exportId)}${suffix}`,
+    'GET',
+    null,
+    '',
+  )
+}
