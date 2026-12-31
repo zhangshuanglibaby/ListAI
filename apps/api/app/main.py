@@ -131,6 +131,7 @@ from . import (
     claim_review,
     conflict_analysis,
     demo_samples,
+    draft_csv,
     evidence_review,
     extractions,
     human_resume,
@@ -6839,6 +6840,131 @@ def verify_export_selection_endpoint(payload: ExportSelectionRequest, request: R
     except (TypeError, ValueError):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
 
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _json(outcome.body, 200)
+
+
+# --- 按冻结清单生成私有无图草稿 CSV（任务 32） -------------------------
+
+EXPORTS_CREATE_NAMESPACE = "exports:create"
+
+
+class ExportCreateRequest(BaseModel):
+    """提交导出作业；只接受预检标识、明确纳入集合与无图确认。
+
+    不接受任何价格、事实、SKU、文案、文件路径或外部地址字段。
+    """
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+    targets: list[dict[str, Any]] | None = None
+    preview_id: str | None = None
+    preview_digest: str | None = None
+    selection: list[dict[str, Any]] | None = None
+    ack_no_images: bool | None = None
+
+
+def _draft_csv_unavailable() -> Response:
+    LOGGER.error("draft csv export rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(EXPORTS_PATH)
+def create_export_endpoint(payload: ExportCreateRequest, request: Request) -> Response:
+    """按 #31 预检通过的冻结清单写出本地私有无图草稿 CSV。
+
+    本端点**只能由人工 admin 会话触发**（会话 + 来源校验 + CSRF + 幂等键）；
+    助手没有导出命令。同键重试只建一个导出 ID。未通过回读前不提供任何下载入口。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{EXPORTS_CREATE_NAMESPACE}:{scope_value}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = draft_csv.create_export(
+            scope_id=scope_value,
+            targets=payload.targets,
+            preview_id=payload.preview_id,
+            preview_digest=payload.preview_digest,
+            selection=payload.selection,
+            ack_no_images=payload.ack_no_images,
+            idempotency_key=idem_key,
+            actor="admin",
+        )
+    except claim_review.ClaimReviewStoreError:
+        return _draft_csv_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _draft_csv_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _draft_csv_unavailable()
+    except listings.ListingStoreError:
+        return _draft_csv_unavailable()
+    except product_images.ImageStoreError:
+        return _draft_csv_unavailable()
+    except assets.AssetStoreError:
+        return _draft_csv_unavailable()
+    except draft_csv.DraftCsvStoreError:
+        return _draft_csv_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.get(EXPORTS_PATH)
+def list_exports_endpoint(
+    request: Request, scope_id: str | None = None, limit: int | None = None
+) -> Response:
+    """导出历史：冻结的纳入与排除明细、模板版本与文件摘要；不含任何磁盘地址。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    try:
+        outcome = draft_csv.list_exports(
+            scope_id=_task_scope(scope_id), limit=limit
+        )
+    except draft_csv.DraftCsvStoreError:
+        return _draft_csv_unavailable()
+    except (TypeError, ValueError):
+        return _json(INVALID_QUERY_ERROR, 400)
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _json(outcome.body, 200)
+
+
+@app.get(EXPORTS_PATH + "/{export_id}")
+def read_export_endpoint(
+    export_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """单条导出记录；本模块**不提供下载入口**（回读校验通过前不可下载）。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    try:
+        outcome = draft_csv.read_export(scope_id=_task_scope(scope_id), export_id=export_id)
+    except draft_csv.DraftCsvStoreError:
+        return _draft_csv_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
     if not outcome.succeeded:
         return _json(outcome.body, outcome.status_code)
     return _json(outcome.body, 200)
