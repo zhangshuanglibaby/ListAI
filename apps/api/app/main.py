@@ -150,6 +150,7 @@ from . import (
     suppliers,
     tasks,
     text_candidates,
+    understanding_workflow,
     vector_retrieval,
     vision_candidates,
     workspace,
@@ -5376,6 +5377,181 @@ def create_conflict_analysis_endpoint(
         outcome.body["blocking_count"],
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 按款执行可恢复的商品理解工作流（任务 21） -------------------------
+
+UNDERSTANDING_WORKFLOW_PATH = PRODUCTS_PATH + "/{product_id}/understanding-workflow"
+UNDERSTANDING_WORKFLOW_DETAIL_PATH = UNDERSTANDING_WORKFLOW_PATH + "/{thread_id}"
+UNDERSTANDING_WORKFLOW_NAMESPACE = "understanding-workflow:run"
+
+
+class UnderstandingWorkflowRequest(BaseModel):
+    """工作流请求体：资料身份、回放样本、任务与输入代次都必须明确。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    asset_ids: list[str]
+    sample_id: str
+    template_version: str
+    output_contract_version: str
+    task_id: str
+    input_generation: int = 1
+    input_revision: int = 1
+    image_id: str | None = None
+    scope_id: str | None = None
+
+
+@app.post(UNDERSTANDING_WORKFLOW_PATH)
+def run_understanding_workflow_endpoint(
+    product_id: str, payload: UnderstandingWorkflowRequest, request: Request
+) -> Response:
+    """按款执行（或恢复）一次商品理解工作流；只走内置回放，不联网、不调用付费模型。
+
+    同一（任务、输入代次、输入版本）重复调用只补未完成的工作，已完成的副作用不重复；
+    输入代次推进后，迟到结果只留诊断，不覆盖新版本。工作流执行成功不代表事实被确认，
+    也不代表刊登获批：全部产物 ``confirmed`` 恒为 ``false``。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    asset_ids = [
+        value.strip()
+        for value in payload.asset_ids
+        if isinstance(value, str) and value.strip()
+    ]
+    sample_id = (payload.sample_id or "").strip()
+    template_version = (payload.template_version or "").strip()
+    output_contract_version = (payload.output_contract_version or "").strip()
+    task_id = (payload.task_id or "").strip()
+    image_id = (payload.image_id or "").strip() or None
+    if (
+        not asset_ids
+        or len(asset_ids) > text_candidates.MAX_MATERIALS
+        or len(set(asset_ids)) != len(asset_ids)
+        or not (sample_id and template_version and output_contract_version and task_id)
+        or int(payload.input_generation) < 1
+    ):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{UNDERSTANDING_WORKFLOW_NAMESPACE}:{scope_value}:{product_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        product = products.get_product(scope_value, product_id)
+    except products.ProductStoreError:
+        LOGGER.error("understanding workflow rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if product is None:
+        return _json(TASK_PRODUCT_NOT_FOUND_ERROR, 404)
+
+    materials: list[text_candidates.MaterialInput] = []
+    for asset_id in asset_ids:
+        try:
+            record = assets.get_asset(scope_value, asset_id)
+            data = assets.read_asset_content(record) if record is not None else None
+        except assets.AssetStoreError:
+            LOGGER.error("understanding workflow rejected: asset storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 资料不存在、不属于本范围或内容不可读：一律 404，不回显任何资料内容。
+        if record is None or data is None:
+            return _json(ASSET_NOT_FOUND_ERROR, 404)
+        materials.append(
+            text_candidates.MaterialInput(
+                asset_id=record.asset_id,
+                mime_type=record.mime_type,
+                title=record.original_filename,
+                data=data,
+            )
+        )
+
+    if image_id is not None:
+        try:
+            image = product_images.get_image(scope_value, image_id)
+        except product_images.ImageStoreError:
+            LOGGER.error("understanding workflow rejected: image storage unavailable")
+            return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+        # 图片不存在或不属于该商品：一律 404，不回显任何图片内容。
+        if image is None or image.product_id != product_id:
+            return _json(IMAGE_NOT_FOUND_ERROR, 404)
+
+    try:
+        active_records = _active_sku_records(scope_value, product_id)
+    except skus.SkuStoreError:
+        LOGGER.error("understanding workflow rejected: sku storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    try:
+        outcome = understanding_workflow.run_workflow(
+            scope_id=scope_value,
+            product_id=product_id,
+            task_id=task_id,
+            input_generation=int(payload.input_generation),
+            input_revision=int(payload.input_revision),
+            materials=materials,
+            image_id=image_id,
+            active_skus=active_records,
+            sample_id=sample_id,
+            template_version=template_version,
+            output_contract_version=output_contract_version,
+        )
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("understanding workflow rejected: checkpoint storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+
+    LOGGER.info(
+        "understanding workflow finished (scope=%s, product=%s, thread=%s, status=%s, issues=%s)",
+        scope_value,
+        product_id,
+        outcome.body.get("thread_id"),
+        outcome.body.get("status"),
+        outcome.body.get("issue_count"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.get(UNDERSTANDING_WORKFLOW_DETAIL_PATH)
+def get_understanding_workflow_endpoint(
+    product_id: str, thread_id: str, request: Request
+) -> Response:
+    """读取线程详情：节点、每次尝试、问题、副作用与失败点；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+
+    try:
+        snapshot = understanding_workflow.get_thread_snapshot(
+            scope_id=scope_value, product_id=product_id, thread_id=thread_id
+        )
+    except understanding_workflow.WorkflowStoreError:
+        LOGGER.error("understanding workflow detail rejected: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    if snapshot is None:
+        return _json(
+            {
+                "code": understanding_workflow.THREAD_NOT_FOUND_CODE,
+                "message": "指定的工作流线程不存在",
+            },
+            404,
+        )
+    return _json(snapshot, 200)
 
 
 # --- 知识文档、版本与结构化片段（任务 34） -----------------------------
