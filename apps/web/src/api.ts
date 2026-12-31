@@ -1913,6 +1913,174 @@ export async function createVisionCandidates(params: {
   }
 }
 
+// 中文资料的属性候选与原文定位（任务 16）：只走内置回放，不联网、不调用付费模型。
+export interface TextCandidateLocator {
+  kind: 'text' | 'cell'
+  offset?: number
+  length?: number
+  sheet?: string
+  cell?: string
+  header?: string
+}
+
+export interface TextCandidateEvidence {
+  asset_id: string
+  digest: string
+  locator: TextCandidateLocator
+  quote: string
+}
+
+export interface TextCandidate {
+  attribute: string
+  raw_value: string | null
+  value: string | null
+  unit: string | null
+  caliber: string | null
+  scope: 'product' | 'sku' | 'unknown'
+  sku_id: string | null
+  value_known: boolean
+  confidence: number
+  low_confidence: boolean
+  source: string
+  confirmed: boolean
+  evidence: TextCandidateEvidence
+}
+
+export interface TextMissingAttribute {
+  attribute: string
+  scope: string
+  reason: string
+}
+
+export interface TextRejectedItem {
+  attribute: string
+  code: string
+  message: string
+}
+
+export interface TextInputSection {
+  kind: 'description' | 'spec_table'
+  title: string
+  asset_id: string
+  digest: string
+  char_count: number
+  sheet?: string
+  headers?: string[]
+  row_count?: number
+}
+
+export interface TextInputBudget {
+  max_chars: number
+  used_chars: number
+  max_table_rows: number
+  table_rows: number
+  within_budget: boolean
+}
+
+export interface TextInputSummary {
+  grouped_by: string
+  asset_ids: string[]
+  sections: TextInputSection[]
+  budget: TextInputBudget
+  active_sku_ids: string[]
+  input_digest: string
+  truncated: boolean
+}
+
+export interface TextCandidatesPayload {
+  candidate_id: string
+  product_id: string
+  asset_ids: string[]
+  mode: string
+  model: string
+  display_name?: string
+  role: string
+  capability?: string
+  status: string
+  candidates: TextCandidate[]
+  missing_attributes: TextMissingAttribute[]
+  rejected: TextRejectedItem[]
+  input_summary: TextInputSummary
+  needs_more_material: boolean
+}
+
+export type TextCandidatesOutcome =
+  | { ok: true; data: TextCandidatesPayload }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      options: string[]
+      pendingSkuIds: string[]
+    }
+
+export async function createTextCandidates(params: {
+  productId: string
+  assetIds: string[]
+  sampleId: string
+  templateVersion: string
+  outputContractVersion: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<TextCandidatesOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    asset_ids: params.assetIds,
+    sample_id: params.sampleId,
+    template_version: params.templateVersion,
+    output_contract_version: params.outputContractVersion,
+  }
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/text-candidates${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as TextCandidatesPayload }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '文本候选生成失败，请重试。',
+      options: Array.isArray(payload?.options) ? (payload.options as string[]) : [],
+      pendingSkuIds: Array.isArray(payload?.pending_sku_ids)
+        ? (payload.pending_sku_ids as string[])
+        : [],
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      options: [],
+      pendingSkuIds: [],
+    }
+  }
+}
+
 // 知识文档、版本与结构化片段（任务 34）：三类来源如实标注，片段按文档与版本隔离。
 export type KnowledgeSourceType = 'platform_snapshot' | 'enterprise_spec' | 'domain_terms'
 

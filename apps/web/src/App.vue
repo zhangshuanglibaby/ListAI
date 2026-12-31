@@ -10,6 +10,7 @@ import AttributeDraftPanel from './AttributeDraftPanel.vue'
 import ListingPanel from './ListingPanel.vue'
 import SupplierLinksPanel from './SupplierLinksPanel.vue'
 import VisionCandidatePanel from './VisionCandidatePanel.vue'
+import TextCandidatePanel from './TextCandidatePanel.vue'
 import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel.vue'
 import KnowledgeRetrievalPanel from './KnowledgeRetrievalPanel.vue'
 import {
@@ -1833,6 +1834,13 @@ onMounted(() => {
               />
 
               <VisionCandidatePanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+                :skus="skuItems"
+              />
+
+              <TextCandidatePanel
                 :product-id="productDetail.product_id"
                 :scope-id="productScopeId"
                 :csrf-token="session?.csrf_token ?? ''"
