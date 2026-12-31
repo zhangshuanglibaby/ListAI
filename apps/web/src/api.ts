@@ -3465,3 +3465,213 @@ export async function reimport(params: {
     params.csrfToken,
   )
 }
+
+// --- 按款执行可恢复的商品理解工作流（任务 21） -------------------------
+
+export interface UnderstandingNodeFailure {
+  attempt: number
+  status: string
+  category: string | null
+  code: string | null
+  detail: string | null
+  checkpoint_id: string
+}
+
+export interface UnderstandingNodeView {
+  node: string
+  label: string
+  status: string
+  committed: boolean
+  attempt_count: number
+  committed_attempt: number | null
+  input_version: string | null
+  trace_id: string | null
+  failure: UnderstandingNodeFailure | null
+}
+
+export interface UnderstandingAttempt {
+  checkpoint_id: string
+  node: string
+  attempt: number
+  mode: string
+  input_version: string
+  trace_id: string
+  status: string
+  budget_kind: string | null
+  budget_owner: string | null
+  failure_category: string | null
+  failure_code: string | null
+  detail: string | null
+  request_id: string | null
+  started_at: string | null
+  finished_at: string | null
+}
+
+export interface UnderstandingEffect {
+  effect_id: string
+  thread_id: string
+  effect_key: string
+  node: string
+  kind: string
+  status: string
+  request_id: string | null
+  may_have_been_billed: boolean
+  detail: string | null
+  created_at: string | null
+}
+
+export interface UnderstandingRetryBudget {
+  shared_across: string[]
+  technical: { limit: number; used: number; remaining: number }
+  schema: { limit: number; used: number; remaining: number }
+  consumed_by: { sdk: number; worker: number }
+  evidence_gap_consumes_budget: boolean
+  note: string
+}
+
+export interface UnderstandingBilling {
+  known_calls: number
+  unknown_calls: number
+  may_have_been_billed: number
+  claims_single_billing: boolean
+  note: string
+}
+
+export interface UnderstandingGuarantees {
+  auto_confirm: boolean
+  facts_confirmed: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  scope_expansion: string
+  retry_budget_shared: boolean
+  restarts_only_unfinished_work: boolean
+  claims_single_billing: boolean
+}
+
+export interface UnderstandingFailurePoint {
+  node: string
+  label: string
+  attempt: number
+  status: string
+  category: string | null
+  code: string | null
+  detail: string | null
+  checkpoint_id: string
+}
+
+export interface UnderstandingWorkflowPayload {
+  workflow_version: string
+  capability: string
+  mode: string
+  model: string | null
+  thread_id: string
+  task_id: string
+  scope_id: string
+  product_id: string
+  input_generation: number
+  input_revision: number
+  input_version: string
+  trace_id: string
+  status: string
+  current_node: string | null
+  next_node: string | null
+  waiting_reason: string | null
+  failure_category: string | null
+  failure_code: string | null
+  nodes: UnderstandingNodeView[]
+  attempts: UnderstandingAttempt[]
+  failure_point: UnderstandingFailurePoint | null
+  text_candidates: Record<string, unknown>[]
+  normalize_groups: Record<string, unknown>[]
+  candidates: ConflictCandidate[]
+  issues: ConflictIssue[]
+  issue_count: number
+  blocking_count: number
+  effects: UnderstandingEffect[]
+  retry_budget: UnderstandingRetryBudget
+  billing: UnderstandingBilling
+  needs_more_material: boolean
+  scope_expansion: string
+  confirmed: boolean
+  guarantees: UnderstandingGuarantees
+}
+
+export type UnderstandingWorkflowOutcome =
+  | { ok: true; data: UnderstandingWorkflowPayload }
+  | { ok: false; status: number; code: string; message: string }
+
+export async function runUnderstandingWorkflow(params: {
+  productId: string
+  assetIds: string[]
+  imageId?: string | null
+  sampleId: string
+  templateVersion: string
+  outputContractVersion: string
+  taskId: string
+  inputGeneration: number
+  inputRevision: number
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<UnderstandingWorkflowOutcome> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  const body: Record<string, unknown> = {
+    asset_ids: params.assetIds,
+    image_id: params.imageId ?? null,
+    sample_id: params.sampleId,
+    template_version: params.templateVersion,
+    output_contract_version: params.outputContractVersion,
+    task_id: params.taskId,
+    input_generation: params.inputGeneration,
+    input_revision: params.inputRevision,
+  }
+  try {
+    const response = await fetch(
+      `/api/v1/products/${encodeURIComponent(params.productId)}/understanding-workflow${query}`,
+      {
+        method: 'POST',
+        headers: {
+          'content-type': 'application/json',
+          accept: 'application/json',
+          'Idempotency-Key': newIdempotencyKey(),
+          'X-CSRF-Token': params.csrfToken,
+        },
+        credentials: 'same-origin',
+        cache: 'no-store',
+        body: JSON.stringify(body),
+      },
+    )
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as UnderstandingWorkflowPayload }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '工作流执行失败，请重试。',
+    }
+  } catch {
+    return { ok: false, status: 0, code: 'network_error', message: '无法连接本地服务。' }
+  }
+}
+
+export async function fetchUnderstandingWorkflow(params: {
+  productId: string
+  threadId: string
+  scopeId?: string | null
+}): Promise<ApiResult<UnderstandingWorkflowPayload>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return getJson<UnderstandingWorkflowPayload>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/understanding-workflow/${encodeURIComponent(
+      params.threadId,
+    )}${query}`,
+  )
+}
