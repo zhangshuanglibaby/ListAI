@@ -3675,3 +3675,509 @@ export async function fetchUnderstandingWorkflow(params: {
     )}${query}`,
   )
 }
+
+// --- 在三栏工作区核实商品事实（任务 22） -------------------------------
+
+export interface ReviewEvidenceEntry {
+  evidence_id: string
+  candidate_id: string
+  role: 'focus' | 'contrast'
+  source_kind: string | null
+  asset_id: string | null
+  image_id: string | null
+  locator: Record<string, unknown> | null
+  region: { x: number; y: number; width: number; height: number } | null
+  region_available: boolean
+  quote: string | null
+  verified: boolean | null
+}
+
+export interface ReviewCandidateView {
+  candidate_id: string
+  kind: string | null
+  attribute: string
+  label: string | null
+  caliber: string
+  caliber_label: string | null
+  value: string
+  unit: string | null
+  scope: string
+  scope_label: string | null
+  applicable_sku_ids: string[]
+  evidence_count: number | null
+  source: string | null
+  confirmed: boolean
+  role: 'focus' | 'contrast'
+}
+
+export interface ReviewIssueHistoryEntry {
+  occurrence: number
+  status: string
+  status_label: string
+  reason: string | null
+  decision_id: string | null
+  thread_id: string
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ReviewIssueState {
+  state_id: string
+  scope_id: string
+  product_id: string
+  issue_key: string
+  occurrence: number
+  thread_id: string
+  rule: string
+  category: string
+  category_label: string
+  level: string
+  level_label: string
+  blocking: boolean
+  code: string
+  status: string
+  status_label: string
+  resolved: boolean
+  reason: string | null
+  decision_id: string | null
+  attribute: string | null
+  attribute_label: string | null
+  caliber: string | null
+  caliber_label: string | null
+  issue_reason: string | null
+  remediation: string | null
+  recheck: string | null
+  candidate_ids: string[]
+  related_sku_ids: string[]
+  locate: ConflictLocate
+  created_at: string | null
+  updated_at: string | null
+  history?: ReviewIssueHistoryEntry[]
+}
+
+export interface ReviewFact {
+  fact_id: string
+  scope_id: string
+  product_id: string
+  revision: number
+  field_code: string | null
+  attribute: string
+  caliber: string
+  caliber_label: string
+  scope: string
+  scope_label: string
+  scope_key: string
+  applicable_sku_ids: string[]
+  value: string
+  unit: string | null
+  status: string
+  confirmed: boolean
+  needs_recheck: boolean
+  decision_id: string | null
+  evidence: Record<string, unknown>[]
+  created_at: string | null
+}
+
+export interface ReviewObservation {
+  observation_id: string
+  scope_id: string
+  product_id: string
+  thread_id: string | null
+  attribute_code: string
+  field_code: string | null
+  caliber: string
+  caliber_label: string
+  scope: string
+  scope_key: string
+  applicable_sku_ids: string[]
+  value: string
+  unit: string | null
+  status: string
+  conflicts_with: string | null
+  asset_id: string | null
+  locator: string | null
+  source: string
+  created_at: string | null
+}
+
+export interface ReviewResumeIntent {
+  intent_id: string
+  scope_id: string
+  product_id: string
+  task_id: string
+  thread_id: string
+  decision_id: string
+  status: string
+  reason: string | null
+  created_at: string | null
+}
+
+export interface ReviewCounts {
+  open: number
+  waiting: number
+  recheck_required: number
+  resolved: number
+  dismissed: number
+  blocking_open: number
+  warning_open: number
+  advisory_open: number
+  confirmed_facts: number
+  facts_needing_recheck: number
+  pending_observations: number
+}
+
+export interface ReviewGuarantees {
+  auto_confirm: boolean
+  human_only: boolean
+  facts_confirmed: boolean
+  listing_approved: boolean
+  approved_for_export: boolean
+  scope_expansion: string
+  machine_may_confirm: boolean
+}
+
+export interface ReviewFilters {
+  level: string | null
+  category: string | null
+  product_id: string | null
+  status: string | null
+}
+
+export interface ReviewProfile {
+  revision: number
+  profile_status: string
+  profile_status_label: string
+}
+
+export interface ReviewFocus {
+  candidate_id: string
+  attribute: string
+  label: string | null
+  caliber: string
+  caliber_label: string | null
+  value: string
+  unit: string | null
+  scope: string
+  scope_label: string | null
+  applicable_sku_ids: string[]
+  locate: ConflictLocate
+  contrast_candidate_ids: string[]
+}
+
+export interface EvidenceReviewWorkspace {
+  review_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  thread_id: string
+  task_id: string | null
+  input_generation: number | null
+  input_version: string | null
+  profile: ReviewProfile
+  filters: ReviewFilters
+  columns: {
+    evidence: ReviewEvidenceEntry[]
+    candidates: ReviewCandidateView[]
+    issues: ReviewIssueState[]
+  }
+  focus: ReviewFocus | null
+  issue: ConflictIssue | null
+  issue_states: ReviewIssueState[]
+  facts: ReviewFact[]
+  observations: ReviewObservation[]
+  decisions: Record<string, unknown>[]
+  resume_intents: ReviewResumeIntent[]
+  counts: ReviewCounts
+  decisions_available: string[]
+  decision_labels: Record<string, string>
+  narrow_screen_collapsible: boolean
+  guarantees: ReviewGuarantees
+}
+
+export interface EvidenceReviewQueue {
+  review_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  filters: ReviewFilters
+  items: ReviewIssueState[]
+  total: number
+  next_cursor: string | null
+  counts: ReviewCounts
+  levels: { level: string; label: string }[]
+  categories: { category: string; label: string }[]
+  statuses: { status: string; label: string }[]
+  guarantees: ReviewGuarantees
+}
+
+export interface EvidenceReviewDecisionResult {
+  review_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  thread_id: string
+  issue_key: string
+  decision: string
+  decision_label: string
+  decision_id: string
+  decision_key: string
+  applied: boolean
+  replayed: boolean
+  previous_revision: number
+  revision: number
+  issue: ReviewIssueState | null
+  fact: ReviewFact | null
+  facts: ReviewFact[]
+  resume_intent: ReviewResumeIntent | null
+  profile: ReviewProfile
+  counts: ReviewCounts
+  filters: ReviewFilters
+  next: ReviewIssueState | null
+  remaining: number
+  guarantees: ReviewGuarantees
+}
+
+export interface EvidenceReviewObservationResult {
+  review_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  observation: ReviewObservation
+  revision: number
+  previous_revision: number
+  preserved_facts: ReviewFact[]
+  facts_needing_recheck: ReviewFact[]
+  issue: ReviewIssueState | null
+  reopened: boolean
+  counts: ReviewCounts
+  profile: ReviewProfile
+  guarantees: ReviewGuarantees
+}
+
+export interface EvidenceReviewSessionResult {
+  review_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  thread_id: string
+  opened: string[]
+  opened_count: number
+  counts: ReviewCounts
+  guarantees: ReviewGuarantees
+}
+
+export interface ReviewUnsubmittedDraft {
+  decision?: string | null
+  candidate_id?: string | null
+  observation_id?: string | null
+  corrected_value?: string | null
+  corrected_unit?: string | null
+  corrected_caliber?: string | null
+  corrected_scope?: string | null
+  applicable_sku_ids?: string[]
+  reason?: string | null
+  evidence?: unknown
+  recheck_passed?: boolean | null
+}
+
+export type EvidenceReviewOutcome<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      currentRevision?: number
+      expectedRevision?: number
+      unsubmitted?: ReviewUnsubmittedDraft
+    }
+
+async function reviewWrite<T>(
+  path: string,
+  body: unknown,
+  csrfToken: string,
+): Promise<EvidenceReviewOutcome<T>> {
+  try {
+    const response = await fetch(path, {
+      method: 'POST',
+      headers: {
+        'content-type': 'application/json',
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: JSON.stringify(body),
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as T }
+    }
+    // 旧页写入冲突：服务端原样回显未提交内容，界面据此保留草稿。
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '核实操作失败，请重试。',
+      currentRevision:
+        typeof payload?.current_revision === 'number' ? payload.current_revision : undefined,
+      expectedRevision:
+        typeof payload?.expected_revision === 'number' ? payload.expected_revision : undefined,
+      unsubmitted: (payload?.unsubmitted as ReviewUnsubmittedDraft | undefined) ?? undefined,
+    }
+  } catch {
+    return { ok: false, status: 0, code: 'network_error', message: '无法连接本地服务。' }
+  }
+}
+
+export async function fetchEvidenceReviewQueue(params: {
+  scopeId?: string | null
+  level?: string | null
+  category?: string | null
+  productId?: string | null
+  status?: string | null
+  cursor?: string | null
+  limit?: number | null
+}): Promise<ApiResult<EvidenceReviewQueue>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    level: params.level ?? null,
+    category: params.category ?? null,
+    product_id: params.productId ?? null,
+    status: params.status ?? null,
+    cursor: params.cursor ?? null,
+    limit: params.limit ?? null,
+  })
+  return getJson<EvidenceReviewQueue>(`/api/v1/evidence-review/queue${query}`)
+}
+
+export async function fetchEvidenceReviewWorkspace(params: {
+  productId: string
+  threadId: string
+  scopeId?: string | null
+  issueKey?: string | null
+  candidateId?: string | null
+  level?: string | null
+  category?: string | null
+  status?: string | null
+}): Promise<ApiResult<EvidenceReviewWorkspace>> {
+  const query = buildQuery({
+    scope_id: params.scopeId ?? null,
+    issue_key: params.issueKey ?? null,
+    candidate_id: params.candidateId ?? null,
+    level: params.level ?? null,
+    category: params.category ?? null,
+    status: params.status ?? null,
+  })
+  return getJson<EvidenceReviewWorkspace>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/evidence-review/threads/${encodeURIComponent(
+      params.threadId,
+    )}${query}`,
+  )
+}
+
+export async function openEvidenceReviewSession(params: {
+  productId: string
+  threadId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<EvidenceReviewSessionResult>> {
+  return reviewWrite<EvidenceReviewSessionResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/evidence-review/sessions`,
+    { thread_id: params.threadId, scope_id: params.scopeId ?? null },
+    params.csrfToken,
+  )
+}
+
+export async function submitEvidenceReviewDecision(params: {
+  productId: string
+  threadId: string
+  issueKey: string
+  decision: string
+  reason: string
+  expectedRevision: number
+  candidateId?: string | null
+  observationId?: string | null
+  correctedValue?: string | null
+  correctedUnit?: string | null
+  correctedCaliber?: string | null
+  correctedScope?: string | null
+  applicableSkuIds?: string[] | null
+  recheckPassed?: boolean | null
+  filters?: ReviewFilters | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<EvidenceReviewDecisionResult>> {
+  const body: Record<string, unknown> = {
+    thread_id: params.threadId,
+    issue_key: params.issueKey,
+    decision: params.decision,
+    reason: params.reason,
+    expected_revision: params.expectedRevision,
+    candidate_id: params.candidateId ?? null,
+    observation_id: params.observationId ?? null,
+    corrected_value: params.correctedValue ?? null,
+    corrected_unit: params.correctedUnit ?? null,
+    corrected_caliber: params.correctedCaliber ?? null,
+    corrected_scope: params.correctedScope ?? null,
+    applicable_sku_ids: params.applicableSkuIds ?? null,
+    recheck_passed: params.recheckPassed ?? null,
+    filters: params.filters ?? null,
+    scope_id: params.scopeId ?? null,
+  }
+  return reviewWrite<EvidenceReviewDecisionResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/evidence-review/decisions`,
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function submitEvidenceReviewObservation(params: {
+  productId: string
+  attributeCode: string
+  caliber: string
+  scope: string
+  value: string
+  unit?: string | null
+  expectedRevision: number
+  threadId?: string | null
+  applicableSkuIds?: string[] | null
+  assetId?: string | null
+  locator?: string | null
+  source?: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<EvidenceReviewObservationResult>> {
+  const body: Record<string, unknown> = {
+    attribute_code: params.attributeCode,
+    caliber: params.caliber,
+    scope: params.scope,
+    value: params.value,
+    unit: params.unit ?? null,
+    expected_revision: params.expectedRevision,
+    thread_id: params.threadId ?? null,
+    applicable_sku_ids: params.applicableSkuIds ?? null,
+    asset_id: params.assetId ?? null,
+    locator: params.locator ?? null,
+    source: params.source ?? 'reimport',
+    scope_id: params.scopeId ?? null,
+  }
+  return reviewWrite<EvidenceReviewObservationResult>(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/evidence-review/observations`,
+    body,
+    params.csrfToken,
+  )
+}

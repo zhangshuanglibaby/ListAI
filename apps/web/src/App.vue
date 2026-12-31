@@ -14,6 +14,7 @@ import TextCandidatePanel from './TextCandidatePanel.vue'
 import NormalizeCandidatePanel from './NormalizeCandidatePanel.vue'
 import ConflictAnalysisPanel from './ConflictAnalysisPanel.vue'
 import UnderstandingWorkflowPanel from './UnderstandingWorkflowPanel.vue'
+import EvidenceReviewPanel from './EvidenceReviewPanel.vue'
 import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel.vue'
 import KnowledgeRetrievalPanel from './KnowledgeRetrievalPanel.vue'
 import {
@@ -1865,6 +1866,13 @@ onMounted(() => {
               />
 
               <UnderstandingWorkflowPanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+                :skus="skuItems"
+              />
+
+              <EvidenceReviewPanel
                 :product-id="productDetail.product_id"
                 :scope-id="productScopeId"
                 :csrf-token="session?.csrf_token ?? ''"
