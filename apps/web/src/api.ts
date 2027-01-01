@@ -6002,3 +6002,321 @@ export async function fetchDraftCsvExport(params: {
     '',
   )
 }
+
+// --- 回读校验、历史下载与失败恢复（任务 33） ---------------------------
+
+export interface ReadbackCheck {
+  check: string
+  rule: string
+  passed: boolean
+  detail: string
+  items?: Record<string, unknown>[]
+}
+
+export interface ReadbackReport {
+  readback_id: string
+  scope_id: string
+  export_id: string
+  actor: string
+  outcome: 'verified' | 'failed'
+  verified: boolean
+  expected_digest: string
+  actual_digest: string | null
+  file_present: boolean
+  size_bytes: number | null
+  row_count: number | null
+  report: {
+    report_version?: string
+    checks?: ReadbackCheck[]
+    failed_checks?: string[]
+    passed?: boolean
+    code?: string | null
+    message?: string | null
+    status_code?: number | null
+    compared_cells?: number
+    orphan_state?: string | null
+    requires_new_preview?: boolean
+    file?: Record<string, unknown>
+    rows?: Record<string, unknown>
+  }
+  created_at: string | null
+}
+
+export interface DownloadRecord {
+  download_id: string
+  scope_id: string
+  export_id: string
+  readback_id: string
+  actor: string
+  status_label: string
+  state: string
+  state_label: string
+  exported_current: boolean
+  current: boolean
+  template: { version: string; columns: string[]; encoding: string }
+  file: {
+    digest: string
+    size_bytes: number
+    row_count: number
+    encoding: string
+    local_private_volume: boolean
+    readback_verified: boolean
+    download_available: boolean
+  }
+  included: Record<string, unknown>[]
+  excluded: Record<string, unknown>[]
+  approval_snapshot: Record<string, unknown>[]
+  counts: {
+    products: number
+    skus: number
+    rows: number
+    excluded_products: number
+  }
+  readback_verified: boolean
+  download_available: boolean
+  final_status_reached: boolean
+  created_at: string | null
+}
+
+export interface VerifiedDownloadNotice {
+  local_simulation: string
+  images: string
+  no_image_ack_label: string
+  local_check: string
+  no_download: string
+  no_external: string
+  status_label: string
+  final_status_label: string
+  exported_state: string
+  exported_state_label: string
+  historical_state: string
+  historical_state_label: string
+}
+
+export interface ReadbackState {
+  delivery_version: string
+  capability: string
+  mode: string
+  export_id: string
+  scope_id: string
+  actor: string
+  status: string
+  status_label: string
+  notices: VerifiedDownloadNotice
+  preview_id: string
+  preview_digest: string
+  selection_digest: string
+  template: { version: string; columns: string[]; encoding: string }
+  included: Record<string, unknown>[]
+  excluded: Record<string, unknown>[]
+  counts: {
+    products: number
+    skus: number
+    rows: number
+    excluded_products: number
+  }
+  file: {
+    digest: string
+    size_bytes: number
+    row_count: number
+    encoding: string
+    local_private_volume: boolean
+    readback_verified: boolean
+    download_available: boolean
+  }
+  readback_verified: boolean
+  download_available: boolean
+  final_status_reached: boolean
+  download_id: string | null
+  readback_id: string | null
+  exported_current: boolean
+  state: string | null
+  delivery: DownloadRecord | null
+  readbacks?: ReadbackReport[]
+  latest_readback?: ReadbackReport | null
+  readback_report?: ReadbackReport['report']
+  created_at: string | null
+  replayed?: boolean
+  message?: string
+  guarantees: Record<string, unknown>
+}
+
+export interface DownloadHistory {
+  delivery_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  items: DownloadRecord[]
+  next_cursor: string | null
+  notices: VerifiedDownloadNotice
+  guarantees: Record<string, unknown>
+  exported_state: string
+  exported_state_label: string
+  message: string
+}
+
+export type VerifiedDownloadOutcome<T> =
+  | { ok: true; data: T }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      body: Record<string, unknown> | null
+    }
+
+export type VerifiedDownloadBlobOutcome =
+  | { ok: true; blob: Blob; filename: string }
+  | {
+      ok: false
+      status: number
+      code: string
+      message: string
+      body: Record<string, unknown> | null
+    }
+
+async function verifiedDownloadRequest<T>(
+  path: string,
+  method: 'GET' | 'POST',
+  body: unknown,
+  csrfToken: string,
+  idempotencyKey?: string,
+): Promise<VerifiedDownloadOutcome<T>> {
+  try {
+    const headers: Record<string, string> = { accept: 'application/json' }
+    if (method === 'POST') {
+      headers['content-type'] = 'application/json'
+      headers['X-CSRF-Token'] = csrfToken
+      if (idempotencyKey) headers['Idempotency-Key'] = idempotencyKey
+    }
+    const response = await fetch(path, {
+      method,
+      headers,
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: method === 'POST' ? JSON.stringify(body) : undefined,
+    })
+    let payload: Record<string, unknown> | null = null
+    try {
+      payload = (await response.json()) as Record<string, unknown>
+    } catch {
+      payload = null
+    }
+    if (response.ok && payload) {
+      return { ok: true, data: payload as unknown as T }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+      message:
+        typeof payload?.message === 'string' && payload.message
+          ? payload.message
+          : '回读校验未通过：不提供下载。',
+      body: payload,
+    }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      body: null,
+    }
+  }
+}
+
+function scopeQuery(scopeId?: string | null, limit?: number): string {
+  const query = new URLSearchParams()
+  if (scopeId) query.set('scope_id', scopeId)
+  if (limit) query.set('limit', String(limit))
+  return query.toString() ? `?${query.toString()}` : ''
+}
+
+export async function requestExportReadback(params: {
+  exportId: string
+  idempotencyKey: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<VerifiedDownloadOutcome<ReadbackState>> {
+  return verifiedDownloadRequest<ReadbackState>(
+    `/api/v1/exports/${encodeURIComponent(params.exportId)}/readback`,
+    'POST',
+    { scope_id: params.scopeId ?? null },
+    params.csrfToken,
+    params.idempotencyKey,
+  )
+}
+
+export async function fetchExportReadback(params: {
+  exportId: string
+  scopeId?: string | null
+  limit?: number
+}): Promise<VerifiedDownloadOutcome<ReadbackState>> {
+  const suffix = scopeQuery(params.scopeId, params.limit)
+  return verifiedDownloadRequest<ReadbackState>(
+    `/api/v1/exports/${encodeURIComponent(params.exportId)}/readback${suffix}`,
+    'GET',
+    null,
+    '',
+  )
+}
+
+export async function fetchDownloadHistory(params: {
+  scopeId?: string | null
+  limit?: number
+}): Promise<VerifiedDownloadOutcome<DownloadHistory>> {
+  const suffix = scopeQuery(params.scopeId, params.limit)
+  return verifiedDownloadRequest<DownloadHistory>(
+    `/api/v1/downloads${suffix}`,
+    'GET',
+    null,
+    '',
+  )
+}
+
+export async function downloadVerifiedExport(params: {
+  exportId: string
+  scopeId?: string | null
+}): Promise<VerifiedDownloadBlobOutcome> {
+  const suffix = scopeQuery(params.scopeId)
+  try {
+    const response = await fetch(
+      `/api/v1/exports/${encodeURIComponent(params.exportId)}/download${suffix}`,
+      {
+        method: 'GET',
+        headers: { accept: 'text/csv, application/json' },
+        credentials: 'same-origin',
+        cache: 'no-store',
+      },
+    )
+    if (!response.ok) {
+      let payload: Record<string, unknown> | null = null
+      try {
+        payload = (await response.json()) as Record<string, unknown>
+      } catch {
+        payload = null
+      }
+      return {
+        ok: false,
+        status: response.status,
+        code: typeof payload?.code === 'string' ? payload.code : 'unknown_error',
+        message:
+          typeof payload?.message === 'string' && payload.message
+            ? payload.message
+            : '未通过回读校验：不提供下载。',
+        body: payload,
+      }
+    }
+    const blob = await response.blob()
+    return { ok: true, blob, filename: `${params.exportId}.csv` }
+  } catch {
+    return {
+      ok: false,
+      status: 0,
+      code: 'network_error',
+      message: '无法连接本地服务，请确认服务已启动后重试。',
+      body: null,
+    }
+  }
+}

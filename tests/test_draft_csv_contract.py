@@ -508,9 +508,12 @@ def test_routes_are_registered_and_no_download_entry_exists() -> None:
     assert "get" in paths[EXPORTS_PATH + "/{export_id}"]
     assert EXPORTS_PREVIEW_PATH in paths
 
-    # 未通过回读前不可下载：本模块不提供任何下载入口。
-    for path in paths:
-        assert "download" not in path, path
+    # 未通过回读前不可下载：#32 自己不提供任何下载入口。
+    # 下载入口由 #33 提供（/api/v1/exports/{export_id}/download 与 /api/v1/downloads），
+    # 且只服务「回读真的通过并登记成功」的导出；#32 的结构性保证保持不变。
+    assert draft_csv._guarantees()["download_entry_provided"] is False
+    assert draft_csv._guarantees()["readback_verified"] is False
+    assert draft_csv._guarantees()["downloadable"] is False
 
 
 def test_module_has_no_duplicate_top_level_names() -> None:

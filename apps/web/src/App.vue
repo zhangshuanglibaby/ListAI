@@ -21,6 +21,7 @@ import ListingRevisionPanel from './ListingRevisionPanel.vue'
 import ClaimReviewPanel from './ClaimReviewPanel.vue'
 import LocalPreviewPanel from './LocalPreviewPanel.vue'
 import DraftCsvPanel from './DraftCsvPanel.vue'
+import VerifiedDownloadPanel from './VerifiedDownloadPanel.vue'
 import KnowledgeDocumentsPanel from './KnowledgeDocumentsPanel.vue'
 import KnowledgeRetrievalPanel from './KnowledgeRetrievalPanel.vue'
 import {
@@ -1920,6 +1921,12 @@ onMounted(() => {
               />
 
               <DraftCsvPanel
+                :product-id="productDetail.product_id"
+                :scope-id="productScopeId"
+                :csrf-token="session?.csrf_token ?? ''"
+              />
+
+              <VerifiedDownloadPanel
                 :product-id="productDetail.product_id"
                 :scope-id="productScopeId"
                 :csrf-token="session?.csrf_token ?? ''"
