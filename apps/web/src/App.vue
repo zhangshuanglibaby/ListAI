@@ -7,6 +7,7 @@ import AssistantProposalsPanel from './AssistantProposalsPanel.vue'
 import AssistantDiagnosisPanel from './AssistantDiagnosisPanel.vue'
 import AssistantEvaluationPanel from './AssistantEvaluationPanel.vue'
 import ProductEvaluationPanel from './ProductEvaluationPanel.vue'
+import RetrievalEvaluationPanel from './RetrievalEvaluationPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
 import ReimportDiffPanel from './ReimportDiffPanel.vue'
@@ -2095,6 +2096,11 @@ onMounted(() => {
             />
 
             <ProductEvaluationPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+            />
+
+            <RetrievalEvaluationPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
             />
