@@ -8905,3 +8905,135 @@ export async function fetchZipImageImportCatalogue(): Promise<
 > {
   return getJson<ZipImageImportCatalogue>('/api/v1/zip-image-imports/catalogue')
 }
+
+// --- 助手卡片跨页联动（任务 53） ---------------------------------------
+
+export const CARD_LINK_TARGET_KINDS = ['product', 'sku', 'task', 'evidence'] as const
+export type CardLinkTargetKind = (typeof CARD_LINK_TARGET_KINDS)[number]
+
+export interface CardLinkRequested {
+  scope_id: string
+  target_kind: string
+  target_id: string
+  product_id: string | null
+  thread_id: string | null
+  expected_revision: number | null
+}
+
+export interface CardLinkPage {
+  page: string
+  module_key: string
+  panel: string
+  label: string
+  scope_id: string
+  target_kind: string
+  target_id: string
+  product_id: string | null
+  thread_id: string | null
+}
+
+export interface CardLinkResolution {
+  capability: string
+  version: string
+  mode: string
+  status: string
+  code: string
+  message: string
+  requested: CardLinkRequested
+  origin: Record<string, unknown> | null
+  origin_digest: string
+  page: CardLinkPage | null
+  target: Record<string, unknown> | null
+  current_revision: number | null
+  read_only: boolean
+  guarantees: Record<string, boolean>
+}
+
+export interface CardLinkTaskEvent {
+  id: number
+  type: string
+  revision: number
+  trace_id: string
+  task_id: string
+}
+
+export interface CardLinkTaskSync extends CardLinkResolution {
+  snapshot: Record<string, unknown> | null
+  events: CardLinkTaskEvent[]
+  event_count: number
+  dropped_event_count: number
+  last_event_id: number
+  cursor_state: string
+  resync_required: boolean
+  task_counts: Record<string, number>
+  task_total: number
+}
+
+export interface CardLinkCatalogue {
+  capability: string
+  version: string
+  mode: string
+  target_kinds: string[]
+  pages: Record<string, { page: string; module_key: string; panel: string; label: string }>
+  statuses: string[]
+  reason_codes: Record<string, string>
+  limits: Record<string, number>
+  forbidden_schemes: string[]
+  guarantees: Record<string, boolean>
+}
+
+export async function resolveCardLink(params: {
+  scopeId: string
+  targetKind: string
+  targetId: string
+  productId?: string | null
+  threadId?: string | null
+  expectedRevision?: number | null
+  origin?: Record<string, unknown> | null
+  csrfToken: string
+}): Promise<ApiResult<CardLinkResolution>> {
+  const body: Record<string, unknown> = {
+    scope_id: params.scopeId,
+    target_kind: params.targetKind,
+    target_id: params.targetId,
+  }
+  if (params.productId) body.product_id = params.productId
+  if (params.threadId) body.thread_id = params.threadId
+  if (params.expectedRevision !== undefined && params.expectedRevision !== null) {
+    body.expected_revision = params.expectedRevision
+  }
+  if (params.origin) body.origin = params.origin
+  return postJson<CardLinkResolution>(
+    '/api/v1/assistant/card-links/resolve',
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function syncCardLinkTask(params: {
+  scopeId: string
+  taskId: string
+  afterEventId?: number | null
+  limit?: number | null
+  csrfToken: string
+}): Promise<ApiResult<CardLinkTaskSync>> {
+  const body: Record<string, unknown> = {
+    scope_id: params.scopeId,
+    task_id: params.taskId,
+  }
+  if (params.afterEventId !== undefined && params.afterEventId !== null) {
+    body.after_event_id = params.afterEventId
+  }
+  if (params.limit !== undefined && params.limit !== null) {
+    body.limit = params.limit
+  }
+  return postJson<CardLinkTaskSync>(
+    '/api/v1/assistant/card-links/task-sync',
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function fetchCardLinkCatalogue(): Promise<ApiResult<CardLinkCatalogue>> {
+  return getJson<CardLinkCatalogue>('/api/v1/assistant/card-links/catalogue')
+}

@@ -5,6 +5,7 @@ import BatchProcessingPanel from './BatchProcessingPanel.vue'
 import AssistantPanel from './AssistantPanel.vue'
 import AssistantProposalsPanel from './AssistantProposalsPanel.vue'
 import AssistantDiagnosisPanel from './AssistantDiagnosisPanel.vue'
+import CardLinkPanel from './CardLinkPanel.vue'
 import AssistantEvaluationPanel from './AssistantEvaluationPanel.vue'
 import ProductEvaluationPanel from './ProductEvaluationPanel.vue'
 import RetrievalEvaluationPanel from './RetrievalEvaluationPanel.vue'
@@ -2089,6 +2090,12 @@ onMounted(() => {
             />
 
             <AssistantDiagnosisPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :products="productItems"
+            />
+
+            <CardLinkPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
               :products="productItems"

@@ -142,6 +142,7 @@ from pydantic import BaseModel, ConfigDict
 
 from . import (
     assistant,
+    assistant_card_links,
     assistant_diagnosis,
     assistant_evaluation,
     assistant_proposals,
@@ -9771,3 +9772,102 @@ def read_zip_image_import_catalogue(request: Request) -> Response:
     if error is not None:
         return error
     return _json(zip_image_import.catalogue(), 200)
+
+
+# --- 助手卡片跨页联动（任务 53） ---------------------------------------
+
+
+ASSISTANT_CARD_LINKS_PATH = "/api/v1/assistant/card-links"
+
+
+class CardLinkResolveRequest(BaseModel):
+    """联动解析入口：只读，参数原样交给后端复查；不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    target_kind: str | None = None
+    target_id: str | None = None
+    product_id: str | None = None
+    thread_id: str | None = None
+    expected_revision: int | None = None
+    origin: dict | None = None
+    scope_id: str | None = None
+
+
+class CardLinkTaskSyncRequest(BaseModel):
+    """断线恢复入口：按游标补发事件并同步最新任务快照；只读。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    task_id: str | None = None
+    after_event_id: int | None = None
+    limit: int | None = None
+    scope_id: str | None = None
+
+
+@app.post(ASSISTANT_CARD_LINKS_PATH + "/resolve")
+def resolve_assistant_card_link_endpoint(
+    payload: CardLinkResolveRequest, request: Request
+) -> Response:
+    """把卡片上的建议目标解析成受控业务页面。
+
+    纯读：不接幂等存储，不入队，不写任何业务记录，不替用户确认任何事情。
+    目标不是自由链接：类型与标识都必须在受控清单内，越界一律拒绝。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _assistant_scope(payload.scope_id)
+    outcome = assistant_card_links.resolve_link(
+        assistant_card_links.LinkRequest(
+            scope_id=scope_value,
+            target_kind=payload.target_kind or "",
+            target_id=payload.target_id or "",
+            product_id=payload.product_id,
+            thread_id=payload.thread_id,
+            expected_revision=payload.expected_revision,
+            origin=payload.origin,
+        )
+    )
+    return _json(outcome.body, outcome.status_code)
+
+
+@app.post(ASSISTANT_CARD_LINKS_PATH + "/task-sync")
+def sync_assistant_card_task_endpoint(
+    payload: CardLinkTaskSyncRequest, request: Request
+) -> Response:
+    """断线恢复：同步最新任务快照并按游标补发事件；只读，不触发任何新操作。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _assistant_scope(payload.scope_id)
+    outcome = assistant_card_links.sync_task(
+        assistant_card_links.TaskSyncRequest(
+            scope_id=scope_value,
+            task_id=payload.task_id or "",
+            after_event_id=payload.after_event_id,
+            limit=(
+                payload.limit
+                if payload.limit is not None
+                else assistant_card_links.DEFAULT_EVENT_LIMIT
+            ),
+        )
+    )
+    return _json(outcome.body, outcome.status_code)
+
+
+@app.get(ASSISTANT_CARD_LINKS_PATH + "/catalogue")
+def read_assistant_card_link_catalogue(request: Request) -> Response:
+    """受控目标类型、受控页面、判定状态、原因码与上限；只读。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(assistant_card_links.catalogue(), 200)
