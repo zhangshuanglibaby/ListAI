@@ -5,6 +5,7 @@ import BatchProcessingPanel from './BatchProcessingPanel.vue'
 import AssistantPanel from './AssistantPanel.vue'
 import AssistantProposalsPanel from './AssistantProposalsPanel.vue'
 import AssistantDiagnosisPanel from './AssistantDiagnosisPanel.vue'
+import AssistantEvaluationPanel from './AssistantEvaluationPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
 import ReimportDiffPanel from './ReimportDiffPanel.vue'
@@ -2085,6 +2086,11 @@ onMounted(() => {
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
               :products="productItems"
+            />
+
+            <AssistantEvaluationPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
             />
 
             <ImportMappingPanel

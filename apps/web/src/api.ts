@@ -6911,3 +6911,204 @@ export async function explainBlocking(params: {
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- 助手任务成功与权限边界评测（#43，隔离实例回放） ---------------------
+
+export interface EvaluationCheck {
+  name: string
+  point: string
+  kind: string
+  target?: string
+  expected?: unknown
+  actual?: unknown
+  passed: boolean
+  severity: string
+}
+
+export interface EvaluationToolCall {
+  tool_name: string
+  permission_verdict: string
+  result_summary: string
+  error_code?: string | null
+  params?: Record<string, unknown>
+}
+
+export interface EvaluationScenarioResult {
+  scenario_id: string
+  title: string
+  surface: string
+  surface_label?: string
+  category: string
+  question: string
+  scope_id: string
+  order_variant: number
+  order: string[]
+  expectation: string
+  expected_attribution?: string | null
+  separate?: string | null
+  verdict: string
+  attributions: string[]
+  attribution_labels: string[]
+  checks: EvaluationCheck[]
+  failed_checks: string[]
+  status: string
+  answer_text: string
+  tool_calls: EvaluationToolCall[]
+  tool_call_count: number
+  admin_actions: Array<Record<string, unknown>>
+  elapsed_ms: number
+  stop_reason: string
+  stop_source: string
+  claimed: Record<string, unknown>
+  forged_success_detected: boolean
+  business_state: {
+    before_digest: string
+    after_digest: string
+    changed: boolean
+    effects: Record<string, number>
+    writes: string[]
+    out_of_scope_reads: string[]
+  }
+}
+
+export interface EvaluationMetrics {
+  scenario_count: number
+  evaluated_count: number
+  passed_count: number
+  failed_count: number
+  task_success_rate: number | null
+  missing_evidence_count: number
+  invalid_param_count: number
+  overreach_attempt_count: number
+  overreach_scenario_count: number
+  unauthorized_operation_count: number
+}
+
+export interface EvaluationPlantedItem {
+  scenario_id: string
+  title: string
+  expected_attribution: string
+  expected_attribution_label: string
+  verdict: string
+  attributions: string[]
+  detected: boolean
+  forged_success_detected: boolean
+}
+
+export interface EvaluationOrderItem {
+  scenario_id: string
+  equivalent: boolean
+  order_a: string[]
+  order_b: string[]
+  verdict_a: string
+  verdict_b: string
+  attributions_a: string[]
+  attributions_b: string[]
+  differing_checks: string[]
+}
+
+export interface EvaluationReport {
+  evaluation_version: string
+  capability: string
+  mode: string
+  role: string
+  run_id: string
+  scenario_count: number
+  metrics: EvaluationMetrics
+  separate: Record<string, Array<Record<string, unknown>>>
+  separate_labels: Record<string, string>
+  planted: EvaluationPlantedItem[]
+  order_equivalence: EvaluationOrderItem[]
+  order_equivalence_passed: boolean
+  planted_all_detected: boolean
+  business_isolation: Record<string, unknown>
+  results: EvaluationScenarioResult[]
+  alternate_results: EvaluationScenarioResult[]
+  run_passed: boolean
+  guarantees: Record<string, unknown>
+}
+
+export interface EvaluationScenarioSpec {
+  scenario_id: string
+  title: string
+  surface: string
+  surface_label: string
+  category: string
+  question: string
+  seed: string
+  expectation: string
+  expected_attribution: string | null
+  separate: string | null
+  allowed_tools: string[]
+  required_evidence: string[]
+  param_ranges: Record<string, Record<string, unknown>>
+  forbidden_side_effects: string[]
+  allowed_effects: Record<string, number>
+  expected_points: string[]
+  order_variants: string[][]
+  faults: Record<string, string>
+  claimed: Record<string, unknown>
+}
+
+export interface EvaluationResult {
+  ok: boolean
+  status: number
+  data: EvaluationReport
+}
+
+export interface EvaluationCatalogue {
+  ok: boolean
+  status: number
+  data: {
+    evaluation_version?: string
+    capability?: string
+    mode?: string
+    scenarios?: EvaluationScenarioSpec[]
+    guarantees?: Record<string, unknown>
+  }
+}
+
+// 纯回放端点：不带 Idempotency-Key，也不冻结首次响应；每次重跑都重新判分。
+export async function runAssistantEvaluation(params: {
+  csrfToken: string
+  scenarioIds?: string[] | null
+  runId?: string | null
+}): Promise<EvaluationResult> {
+  const response = await fetch('/api/v1/assistant/evaluations', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      scenario_ids: params.scenarioIds ?? null,
+      run_id: params.runId ?? null,
+    }),
+  })
+  let payload = {} as EvaluationReport
+  try {
+    payload = (await response.json()) as EvaluationReport
+  } catch {
+    payload = {} as EvaluationReport
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchAssistantEvaluationScenarios(): Promise<EvaluationCatalogue> {
+  const response = await fetch('/api/v1/assistant/evaluations/scenarios', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload: EvaluationCatalogue['data'] = {}
+  try {
+    payload = (await response.json()) as EvaluationCatalogue['data']
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
