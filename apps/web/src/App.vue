@@ -10,6 +10,7 @@ import ProductEvaluationPanel from './ProductEvaluationPanel.vue'
 import RetrievalEvaluationPanel from './RetrievalEvaluationPanel.vue'
 import LocalTracingPanel from './LocalTracingPanel.vue'
 import ExperimentReportPanel from './ExperimentReportPanel.vue'
+import ExperimentComparisonPanel from './ExperimentComparisonPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
 import ReimportDiffPanel from './ReimportDiffPanel.vue'
@@ -2117,6 +2118,10 @@ onMounted(() => {
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
               :products="productItems"
+            />
+
+            <ExperimentComparisonPanel
+              :csrf-token="session?.csrf_token ?? ''"
             />
 
             <ImportMappingPanel

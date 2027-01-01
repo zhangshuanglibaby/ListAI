@@ -8441,3 +8441,268 @@ export async function fetchExperimentReportCatalogue(): Promise<ExperimentReport
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- #51 按样本比较两次实验（只读对比；仓库里没有持久化的运行记录存储） ---
+
+export interface ExperimentComparisonSide {
+  status: string
+  status_label: string
+  outcome: string | null
+  degraded: boolean
+  degradation: string | null
+  violations: string[]
+  evidence_refs: string[]
+  trace_refs: string[]
+}
+
+export interface ExperimentComparisonMetricDelta {
+  metric: string
+  left: number | null
+  right: number | null
+  delta: number | null
+  comparable: boolean
+  reasons: string[]
+  reason_labels: string[]
+}
+
+export interface ExperimentComparisonRow {
+  sample_id: string
+  label: string | null
+  left: ExperimentComparisonSide
+  right: ExperimentComparisonSide
+  metrics: ExperimentComparisonMetricDelta[]
+  improved_metrics: string[]
+  regressed_metrics: string[]
+  incomparable_metrics: string[]
+}
+
+export interface ExperimentComparisonCondition {
+  dimension: string
+  label: string
+  left: unknown
+  right: unknown
+  known: boolean
+  changed: boolean | null
+}
+
+export interface ExperimentComparisonSourcePointer {
+  name: string
+  available: boolean
+  reason: string | null
+  product_id?: string | null
+  span_count?: number | null
+  trace_ids?: string[]
+  path?: string | null
+  read_only?: boolean
+}
+
+export interface ExperimentComparisonEvidencePointer {
+  available: boolean
+  refs: string[]
+  count: number
+  reason: string | null
+  read_only: boolean
+}
+
+export interface ExperimentComparisonViolation {
+  code: string
+  label: string
+  rule: string | null
+  summary: string | null
+  sample_id: string
+  hard: boolean
+  known: boolean
+}
+
+export interface ExperimentComparisonDrilldownEntry {
+  sample_id: string
+  metric: string
+  delta: number | null
+  left: {
+    evidence: ExperimentComparisonEvidencePointer
+    trace: ExperimentComparisonSourcePointer
+    violations: ExperimentComparisonViolation[]
+  }
+  right: {
+    evidence: ExperimentComparisonEvidencePointer
+    trace: ExperimentComparisonSourcePointer
+    violations: ExperimentComparisonViolation[]
+  }
+  read_only: boolean
+}
+
+export interface ExperimentComparisonMetricBlock {
+  metric: string
+  paired_sample_count: number
+  compared_count: number
+  incomparable_count: number
+  improved_count: number
+  regressed_count: number
+  unchanged_count: number
+  mean_delta: number | null
+  incomparable_reasons: Record<string, number>
+  mixed_caliber: {
+    denominator: number
+    improved_count: number
+    degraded_counted_as_not_improved: number
+    note: string
+  }
+}
+
+export interface ExperimentComparison {
+  comparison_version?: string
+  capability?: string
+  mode?: string
+  comparison_id?: string
+  generated_at?: string
+  run_store?: {
+    available: boolean
+    persisted_run_records: boolean
+    reason: string
+    history_reports_are_read_only: boolean
+  }
+  left?: Record<string, unknown>
+  right?: Record<string, unknown>
+  conditions?: {
+    dimensions: ExperimentComparisonCondition[]
+    changed_dimensions: string[]
+    changed_count: number
+    unknown_dimensions: string[]
+    attribution: {
+      blocked: boolean
+      reason: string
+      single_variable_dimension: string | null
+      note: string
+    }
+    mode: {
+      left: string | null
+      right: string | null
+      left_label: string
+      right_label: string
+      mixed: boolean
+    }
+    note?: string
+  }
+  pairing?: {
+    identity_key: { left: string | null; right: string | null }
+    identity_matches: boolean
+    paired_sample_ids: string[]
+    added: { sample_ids: string[]; count: number }
+    missing: { sample_ids: string[]; count: number }
+    failed: { sample_ids: string[]; left: string[]; right: string[]; count: number; note?: string }
+    degraded: { sample_ids: string[]; left: string[]; right: string[]; count: number; note?: string }
+    untested_sample_ids: string[]
+    counts: {
+      paired: number
+      added: number
+      missing: number
+      failed: number
+      degraded: number
+      untested: number
+    }
+    note?: string
+  }
+  rows?: ExperimentComparisonRow[]
+  metrics?: ExperimentComparisonMetricBlock[]
+  regressions?: Array<{
+    sample_id: string
+    label: string | null
+    metric: string
+    left: number | null
+    right: number | null
+    delta: number | null
+  }>
+  drilldown?: ExperimentComparisonDrilldownEntry[]
+  violations?: {
+    catalogue: Array<{ code: string; label: string; rule: string; summary: string }>
+    left: ExperimentComparisonViolation[]
+    right: ExperimentComparisonViolation[]
+    unknown_codes: { left: string[]; right: string[] }
+    hard_violation_count: { left: number; right: number }
+    any_hard_violation: boolean
+    note?: string
+  }
+  conclusion?: {
+    status: string
+    attribution_blocked: boolean
+    attribution_allowed: boolean
+    improvement_claim: string
+    improvement_measured: boolean
+    reasons: string[]
+    reason_labels: string[]
+    note?: string
+  }
+  untested?: Array<{ item: string; reason: string }>
+  guarantees?: Record<string, unknown>
+  digest?: string
+}
+
+export interface ExperimentComparisonEnvelope {
+  ok: boolean
+  status: number
+  data: ExperimentComparison
+}
+
+export interface ExperimentComparisonCatalogue {
+  ok: boolean
+  status: number
+  data: {
+    comparison_version?: string
+    capability?: string
+    mode?: string
+    conditions?: Array<{ dimension: string; label: string; required: boolean }>
+    hard_violations?: Array<{ code: string; label: string; rule: string; summary: string }>
+    run_modes?: Array<{ mode: string; label: string }>
+    sample_statuses?: Array<{ status: string; label: string }>
+    run_store?: { available: boolean; reason: string }
+    untested?: Array<{ item: string; reason: string }>
+    guarantees?: Record<string, unknown>
+  }
+}
+
+// 纯对比端点：不带 Idempotency-Key，也不冻结首次响应；换一份报告重发必须拿到新结论。
+export async function compareExperimentRuns(params: {
+  csrfToken: string
+  left: Record<string, unknown>
+  right: Record<string, unknown>
+  comparisonId?: string | null
+}): Promise<ExperimentComparisonEnvelope> {
+  const response = await fetch('/api/v1/experiment-comparisons', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      left: params.left,
+      right: params.right,
+      comparison_id: params.comparisonId ?? null,
+    }),
+  })
+  let payload = {} as ExperimentComparison
+  try {
+    payload = (await response.json()) as ExperimentComparison
+  } catch {
+    payload = {} as ExperimentComparison
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchExperimentComparisonCatalogue(): Promise<ExperimentComparisonCatalogue> {
+  const response = await fetch('/api/v1/experiment-comparisons/catalogue', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload: ExperimentComparisonCatalogue['data'] = {}
+  try {
+    payload = (await response.json()) as ExperimentComparisonCatalogue['data']
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
