@@ -286,6 +286,20 @@ def test_price_and_import_business_items_are_never_scored() -> None:
                 assert raw["attribute"] not in excluded
 
 
+def test_dataset_validation_rejects_an_unregistered_sku(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original = product_evaluation._RESPONSES["CASE-019"]["separate_fusion"]
+    broken = dict(original)
+    broken["items"] = tuple(
+        dict(raw, sku_ids=("no-such-sku",)) if index == 1 else raw
+        for index, raw in enumerate(original["items"])
+    )
+    monkeypatch.setitem(product_evaluation._RESPONSES["CASE-019"], "separate_fusion", broken)
+    with pytest.raises(product_evaluation.EvaluationDatasetError):
+        product_evaluation._validate_dataset()
+
+
 def test_dataset_validation_rejects_a_broken_dataset(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:

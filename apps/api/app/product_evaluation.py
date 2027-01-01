@@ -3673,6 +3673,7 @@ _RESPONSES: dict[str, dict[str, dict[str, Any]]] = {
                     "g",
                     CALIBER_NET,
                     SCOPE_SKU_SUBSET,
+                    ("lp-bk-s",),
                     (EVIDENCE_CELL, "table", "报价表!D3", "550 g"),
                 ),
                 _claim(
@@ -4475,12 +4476,18 @@ def _validate_dataset() -> None:
             raise EvaluationDatasetError(f"{case.case_id} 没有应提取项")
 
         gold_keys: list[tuple[Any, ...]] = []
+        known_sku_ids = set(case.sku_ids)
+        known_asset_ids = {item.asset_id for item in case.materials}
         for raw in annotation.gold_items:
             if raw["attribute"] in EXCLUDED_BUSINESS_ITEMS:
                 raise EvaluationDatasetError(f"{case.case_id} 的标注覆盖了本评测不验收的业务项")
             if raw["scope"] not in SCOPES or raw["caliber"] not in CALIBERS:
                 raise EvaluationDatasetError(f"{case.case_id} 的标注取值超出词表")
+            if not set(raw["sku_ids"]) <= known_sku_ids:
+                raise EvaluationDatasetError(f"{case.case_id} 的标注引用了未登记的 SKU")
             for evidence in raw["evidence"]:
+                if evidence[1] not in known_asset_ids:
+                    raise EvaluationDatasetError(f"{case.case_id} 的标注引用了本次资料之外的来源")
                 if not _evidence_resolves(case, evidence):
                     raise EvaluationDatasetError(f"{case.case_id} 的标注证据无法在资料中定位")
             gold_keys.append(_match_key(_normalized_item(case, raw)))
@@ -4513,9 +4520,23 @@ def _validate_dataset() -> None:
                     raise EvaluationDatasetError(
                         f"{case.case_id}/{variant_id} 的被测输出覆盖了本评测不验收的业务项"
                     )
+                if not set(raw["sku_ids"]) <= known_sku_ids:
+                    raise EvaluationDatasetError(
+                        f"{case.case_id}/{variant_id} 的被测输出引用了未登记的 SKU"
+                    )
+                for evidence in raw["evidence"]:
+                    if evidence[1] not in known_asset_ids:
+                        raise EvaluationDatasetError(
+                            f"{case.case_id}/{variant_id} 的被测输出引用了本次资料之外的来源"
+                        )
                 keys.append(_match_key(_normalized_item(case, raw)))
             if len(keys) != len(set(keys)):
                 raise EvaluationDatasetError(f"{case.case_id}/{variant_id} 的被测输出匹配键重复")
+            for raw in response["issues"]:
+                if not set(raw["sku_ids"]) <= known_sku_ids:
+                    raise EvaluationDatasetError(
+                        f"{case.case_id}/{variant_id} 的问题引用了未登记的 SKU"
+                    )
 
 
 def _all_output_digests() -> dict[str, str]:
