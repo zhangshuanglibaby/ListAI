@@ -8706,3 +8706,202 @@ export async function fetchExperimentComparisonCatalogue(): Promise<ExperimentCo
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- 按货号批量导入 ZIP 图片（任务 46） --------------------------------
+
+export interface ZipImageImportProductCandidate {
+  supplier_product_id: string
+  supplier_id: string
+  product_id: string
+  supplier_product_no: string
+}
+
+export interface ZipImageImportSpecCandidate {
+  sku_id: string
+  product_id: string
+  internal_code: string
+  external_code: string | null
+  options: { name: string; value: string }[]
+  status: string
+}
+
+export interface ZipImageImportEntry {
+  entry_id: string
+  asset_id: string
+  archive_name: string
+  original_filename: string
+  digest: string
+  mime_type: string
+  size_bytes: number
+  width: number
+  height: number
+  dimensions_known: boolean
+  level: 'style' | 'spec' | 'unresolved'
+  issue: string | null
+  reason: string | null
+  supplier_product_no: string | null
+  product_id: string | null
+  sku_id: string | null
+  product_no_candidates: string[]
+  product_candidates: ZipImageImportProductCandidate[]
+  spec_candidates: ZipImageImportSpecCandidate[]
+  issues: string[]
+  requires_explicit_target: boolean
+}
+
+export interface ZipImageImportRejectedEntry {
+  archive_name: string
+  reason: string
+  reason_label: string
+  message: string
+}
+
+export interface ZipImageImportIssueBlock {
+  issue: string
+  entry_ids?: string[]
+  entry_id?: string
+  original_filename?: string
+  digest?: string
+  reason?: string
+  reason_label?: string
+  message: string
+  product_no_candidates?: string[]
+  product_candidates?: ZipImageImportProductCandidate[]
+  spec_candidates?: ZipImageImportSpecCandidate[]
+}
+
+export interface ZipImageImportPlan {
+  run_id: string
+  scope_id: string
+  supplier_id: string | null
+  status: string
+  revision: number
+  context_digest: string
+  counts: Record<string, number>
+  entries: ZipImageImportEntry[]
+  issues: {
+    duplicate_filenames: ZipImageImportIssueBlock[]
+    ambiguous: ZipImageImportIssueBlock[]
+    orphans: ZipImageImportIssueBlock[]
+    duplicate_contents: ZipImageImportIssueBlock[]
+  }
+  rejected_entries: ZipImageImportRejectedEntry[]
+  staged: { asset_id: string; created_by_this_run: boolean }[]
+  guarantees: Record<string, boolean>
+  note: string
+}
+
+export interface ZipImageImportLinked {
+  entry_id: string
+  asset_id: string
+  product_id: string
+  sku_id: string | null
+  target_type: string
+  image_id: string
+  warnings: { code: string; message: string }[]
+  outside_candidates: boolean
+}
+
+export interface ZipImageImportResult {
+  run_id: string
+  scope_id: string
+  status: string
+  revision: number
+  linked: ZipImageImportLinked[]
+  counts: Record<string, number>
+  guarantees: Record<string, boolean>
+  note: string
+}
+
+export interface ZipImageImportCatalogue {
+  capability?: string
+  import_version?: string
+  limits?: Record<string, unknown>
+  structural_reasons?: { reason: string; label: string }[]
+  entry_reasons?: { reason: string; label: string }[]
+  issue_blocks?: { issue: string; label: string }[]
+  guarantees?: Record<string, boolean>
+  note?: string
+}
+
+export async function previewZipImageImport(params: {
+  file: File
+  scopeId?: string | null
+  supplierId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ZipImageImportPlan>> {
+  const form = new FormData()
+  form.append('file', params.file, params.file.name)
+  if (params.scopeId) {
+    form.append('scope_id', params.scopeId)
+  }
+  if (params.supplierId) {
+    form.append('supplier_id', params.supplierId)
+  }
+  try {
+    const response = await fetch('/api/v1/zip-image-imports/preview', {
+      method: 'POST',
+      headers: {
+        accept: 'application/json',
+        'Idempotency-Key': newIdempotencyKey(),
+        'X-CSRF-Token': params.csrfToken,
+      },
+      credentials: 'same-origin',
+      cache: 'no-store',
+      body: form,
+    })
+    if (response.ok) {
+      return { ok: true, data: (await response.json()) as ZipImageImportPlan }
+    }
+    return {
+      ok: false,
+      status: response.status,
+      message: await readErrorMessage(response, '图片包预检失败，请重试。'),
+    }
+  } catch {
+    return { ok: false, status: 0, message: '无法连接本地服务，请确认服务已启动后重试。' }
+  }
+}
+
+export async function confirmZipImageImport(params: {
+  runId: string
+  selections: { entry_id: string; product_id: string; sku_id: string | null }[]
+  expectedRevision?: number | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ZipImageImportResult>> {
+  const body: Record<string, unknown> = { selections: params.selections }
+  if (params.expectedRevision !== undefined && params.expectedRevision !== null) {
+    body.expected_revision = params.expectedRevision
+  }
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<ZipImageImportResult>(
+    `/api/v1/zip-image-imports/${encodeURIComponent(params.runId)}/confirm`,
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function cancelZipImageImport(params: {
+  runId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<ApiResult<ZipImageImportResult>> {
+  const body: Record<string, unknown> = {}
+  if (params.scopeId) {
+    body.scope_id = params.scopeId
+  }
+  return postJson<ZipImageImportResult>(
+    `/api/v1/zip-image-imports/${encodeURIComponent(params.runId)}/cancel`,
+    body,
+    params.csrfToken,
+  )
+}
+
+export async function fetchZipImageImportCatalogue(): Promise<
+  ApiResult<ZipImageImportCatalogue>
+> {
+  return getJson<ZipImageImportCatalogue>('/api/v1/zip-image-imports/catalogue')
+}
