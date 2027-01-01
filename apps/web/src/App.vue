@@ -3,6 +3,7 @@ import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
 import BatchProcessingPanel from './BatchProcessingPanel.vue'
 import AssistantPanel from './AssistantPanel.vue'
+import AssistantProposalsPanel from './AssistantProposalsPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
 import ReimportDiffPanel from './ReimportDiffPanel.vue'
@@ -2068,6 +2069,12 @@ onMounted(() => {
             />
 
             <BatchProcessingPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :products="productItems"
+            />
+
+            <AssistantProposalsPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
               :products="productItems"

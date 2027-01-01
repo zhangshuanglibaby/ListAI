@@ -74,6 +74,14 @@
 - GET    /api/v1/assistant/turns/{turn_id}：按范围读取已保存的轮次快照；
 - GET    /api/v1/assistant/turns/{turn_id}/events：按范围补发已存 SSE 事件，不重复调用模型。
 
+任务 40 的受控重新生成任务预览与确认接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/assistant/proposals：执行 propose_regeneration 或 propose_batch_task，
+  只产生任务确认卡（必须带 Idempotency-Key；不入队任何任务；白名单之外的工具一律拒绝
+  并只回指人工操作入口）；
+- GET    /api/v1/assistant/proposals/{proposal_id}：按范围读取提议与真实进度卡；
+- POST   /api/v1/proposals/{proposal_id}/confirm：admin 主动确认，重新核对范围、版本、
+  有效期与预算后才入队；同一确认重放只产生一个有效批次，结果仍为候选。
+
 任务 17 的视觉候选接口（同样要求同源 admin 会话；写请求额外校验来源与 CSRF）：
 - POST   /api/v1/products/{product_id}/vision-candidates：按图片与回放样本给出规格参数候选
   （必须带 Idempotency-Key；只走内置回放，不联网、不上传图片；候选不确认任何事实，
@@ -134,6 +142,7 @@ from pydantic import BaseModel, ConfigDict
 
 from . import (
     assistant,
+    assistant_proposals,
     assets,
     attributes,
     batch_processing,
@@ -8598,4 +8607,208 @@ def cancel_batch_endpoint(
 
     if outcome.status_code != 200:
         return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 预览并确认受控重新生成任务（任务 40） -----------------------------
+
+ASSISTANT_PROPOSALS_PATH = "/api/v1/assistant/proposals"
+ASSISTANT_PROPOSAL_DETAIL_PATH = ASSISTANT_PROPOSALS_PATH + "/{proposal_id}"
+PROPOSAL_CONFIRM_PATH = "/api/v1/proposals/{proposal_id}/confirm"
+
+ASSISTANT_PROPOSAL_CREATE_NAMESPACE = "assistant-proposals:create"
+PROPOSAL_CONFIRM_NAMESPACE = "assistant-proposals:confirm"
+
+
+class AssistantProposalRequest(BaseModel):
+    """助手工具入口：只接受两个提议工具，参数原样交给后端复查。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    tool: str | None = None
+    params: dict | None = None
+    question: str | None = None
+    ttl_seconds: int | None = None
+    scope_id: str | None = None
+
+
+class ProposalConfirmRequest(BaseModel):
+    """确认必须提交预览时展示的摘要；范围、版本或预算不一致即拒绝。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_digest: str | None = None
+    target_digest: str | None = None
+    product_ids: list[str] | None = None
+    concurrency_budget: int | None = None
+    scope_id: str | None = None
+
+
+def _proposal_unavailable() -> Response:
+    LOGGER.error("assistant proposal rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(ASSISTANT_PROPOSALS_PATH)
+def create_assistant_proposal_endpoint(
+    payload: AssistantProposalRequest, request: Request
+) -> Response:
+    """执行一个提议工具：只产生任务确认卡，不入队任何任务、不派发任何一款。
+
+    白名单之外的工具（改价、确认事实、批准、删除、重置、导出、发布）一律拒绝，
+    并只回指人工操作入口；拒绝路径不写任何行。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    tool = (payload.tool or "").strip()
+    question = (payload.question or "").strip()
+    if not tool or len(question) > assistant_proposals.MAX_QUESTION_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _assistant_scope(payload.scope_id)
+    namespace = f"{ASSISTANT_PROPOSAL_CREATE_NAMESPACE}:{scope_value}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        result = assistant_proposals.call_tool(
+            tool,
+            payload.params or {},
+            scope_id=scope_value,
+            trace_id=f"trc-{fingerprint[:16]}",
+            question=question,
+            ttl_seconds=payload.ttl_seconds,
+        )
+    except assistant_proposals.ProposalStoreError:
+        return _proposal_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _proposal_unavailable()
+    except batch_processing.BatchStoreError:
+        return _proposal_unavailable()
+    except products.ProductStoreError:
+        return _proposal_unavailable()
+
+    if not result.ok:
+        body = dict(result.payload or {})
+        body.setdefault("code", result.error_code or "PROPOSAL_REJECTED")
+        body.setdefault("message", "本次没有产生任何任务预览。")
+        body["tool"] = result.tool_name
+        body["permission_verdict"] = result.permission_verdict
+        body["guarantees"] = assistant_proposals._guarantees()
+        body["writes"] = 0
+        body["tasks_created"] = 0
+        if result.error_code == assistant_proposals.MANUAL_ENTRY_REQUIRED_CODE:
+            return _json(body, 403)
+        if result.error_code == assistant_proposals.INVALID_TOOL_PARAMS_CODE:
+            return _json(body, 422)
+        return _json(body, 422)
+
+    body = dict(result.payload or {})
+    body["card"] = result.card
+    body["tool"] = result.tool_name
+    body["permission_verdict"] = result.permission_verdict
+    LOGGER.info(
+        "assistant proposal created (scope=%s, tool=%s, products=%s, enqueued=0)",
+        scope_value,
+        result.tool_name,
+        (body.get("proposal") or {}).get("product_count"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 201, body)
+
+
+@app.get(ASSISTANT_PROPOSAL_DETAIL_PATH)
+def read_assistant_proposal_endpoint(proposal_id: str, request: Request) -> Response:
+    """按范围读取提议与真实进度卡；只读，不推进任何状态，也不入队。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _assistant_scope(request.query_params.get("scope_id"))
+    try:
+        body = assistant_proposals.read_proposal(
+            scope_id=scope_value,
+            proposal_id=proposal_id,
+        )
+    except assistant_proposals.ProposalStoreError:
+        return _proposal_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _proposal_unavailable()
+    except batch_processing.BatchStoreError:
+        return _proposal_unavailable()
+    except batch_processing.BatchNotFoundError:
+        return _json(
+            {"code": batch_processing.BATCH_NOT_FOUND_CODE, "message": "指定的批次不存在"},
+            404,
+        )
+    if body.get("code") == assistant_proposals.PROPOSAL_NOT_FOUND_CODE:
+        return _json(body, 404)
+    return _json(body, 200)
+
+
+@app.post(PROPOSAL_CONFIRM_PATH)
+def confirm_proposal_endpoint(
+    proposal_id: str, payload: ProposalConfirmRequest, request: Request
+) -> Response:
+    """admin 主动确认：重新核对范围、版本、有效期与预算后才入队，且只入队一次。
+
+    本端点不是助手工具：助手不能代调。确认不确认事实、不批准刊登、不导出、不下载、
+    不发布；重生成结果仍是候选，必须由人工另行采纳。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _assistant_scope(payload.scope_id)
+    namespace = f"{PROPOSAL_CONFIRM_NAMESPACE}:{scope_value}:{proposal_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = assistant_proposals.confirm_proposal(
+            scope_id=scope_value,
+            proposal_id=proposal_id,
+            scope_digest=payload.scope_digest or "",
+            target_digest=payload.target_digest or "",
+            confirm_key=f"{namespace}:{idem_key}",
+            product_ids=payload.product_ids,
+            concurrency_budget=payload.concurrency_budget,
+            dispatch=lambda item: _batch_dispatch_item(scope_value, item),
+        )
+    except assistant_proposals.ProposalStoreError:
+        return _proposal_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _proposal_unavailable()
+    except batch_processing.BatchStoreError:
+        return _proposal_unavailable()
+    except products.ProductStoreError:
+        return _proposal_unavailable()
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    LOGGER.info(
+        "assistant proposal confirmed (scope=%s, proposal=%s, replayed=%s, tasks=%s)",
+        scope_value,
+        proposal_id,
+        outcome.body.get("replayed"),
+        outcome.body.get("tasks_created"),
+    )
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
