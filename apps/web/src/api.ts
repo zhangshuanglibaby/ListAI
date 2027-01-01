@@ -7660,3 +7660,421 @@ export async function fetchRetrievalEvaluationQuestions(): Promise<RetrievalEval
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- 追踪单款执行与模型用量（任务 44，观测台） -------------------------
+
+export interface LocalTraceUsage {
+  prompt_tokens: number | null
+  completion_tokens: number | null
+  cached_tokens: number | null
+  total_tokens: number | null
+  known: boolean
+}
+
+export interface LocalTraceCost {
+  kind: string | null
+  kind_label: string | null
+  known: boolean
+  amount: string | null
+  currency: string | null
+  price_date: string | null
+  may_have_been_billed: boolean
+  reason: string | null
+}
+
+export interface LocalTraceRetryScope {
+  category: string
+  category_label: string
+  retryable: boolean
+  remaining: number
+  limit: number
+  reason: string | null
+  note: string
+}
+
+export interface LocalTraceAttempt {
+  span_id: string | null
+  trace_id: string | null
+  parent_span_id: string | null
+  kind: string | null
+  name: string | null
+  attempt: number
+  status: string | null
+  status_label: string | null
+  finish_reason: string | null
+  error_code: string | null
+  error_category: string | null
+  retry_scope: LocalTraceRetryScope
+  request_id: string | null
+  model: string | null
+  model_version: string | null
+  model_version_known: boolean
+  template_digest: string | null
+  schema_digest: string | null
+  started_at: string | null
+  ended_at: string | null
+  duration_ms: number | null
+  wait_kind: string | null
+  usage: LocalTraceUsage
+  cost: LocalTraceCost
+  source: string | null
+}
+
+export interface LocalTraceSpan {
+  span_id: string | null
+  trace_id: string | null
+  parent_span_id: string | null
+  kind: string | null
+  name: string | null
+  status: string | null
+  product_id: string | null
+  batch_id: string | null
+  task_id: string | null
+  thread_id: string | null
+  input_generation: number | null
+  input_version: string | null
+  attempt: number
+  wait_kind: string | null
+  started_at: string | null
+  ended_at: string | null
+  duration_ms: number | null
+  error_code: string | null
+  error_category: string | null
+  retryable: boolean
+  request_id: string | null
+  model: string | null
+  model_version: string | null
+  template_digest: string | null
+  schema_digest: string | null
+  usage: Record<string, unknown>
+  cost: Record<string, unknown>
+  detail: Record<string, unknown>
+  redaction: Record<string, number>
+  source: string | null
+}
+
+export interface LocalTraceTime {
+  wall_clock_ms: number | null
+  processing_ms: number | null
+  queue_ms: number | null
+  human_wait_ms: number | null
+  span_duration_sum_ms: number | null
+  parallel_overlap_ms: number | null
+  parallel_detected: boolean
+  spans_without_duration: number
+  note: string
+}
+
+export interface LocalTraceCostGroup {
+  kind: string
+  kind_label: string
+  currency: string | null
+  price_date: string | null
+  amount: string | null
+  attempt_count: number
+  average_per_succeeded_product?: string | null
+}
+
+export interface LocalTraceCostSummary {
+  attempt_count: number
+  known_attempt_count: number
+  unknown_attempt_count: number
+  replay_attempt_count: number
+  estimated_attempt_count: number
+  actual_attempt_count: number
+  groups: LocalTraceCostGroup[]
+  unknown_reasons: string[]
+  may_have_been_billed_count: number
+  note: string
+}
+
+export interface LocalTraceDelivery {
+  mode: string
+  succeeded_products: number
+  failed_products: number
+  unknown_attempt_count: number
+  replay_attempt_count: number
+  groups: LocalTraceCostGroup[]
+  average_computed: boolean
+  average_not_computed_reason: string | null
+  note: string
+}
+
+export interface LocalTraceEvidence {
+  candidate_id: string | null
+  attribute: string | null
+  caliber: string | null
+  scope: string | null
+  value: string | null
+  unit: string | null
+  applicable_sku_ids: string[]
+  evidence_id: string
+  source_kind: string | null
+  asset_id: string | null
+  image_id: string | null
+  locator: Record<string, unknown> | null
+  quote_recorded: boolean
+}
+
+export interface LocalTraceDecision {
+  decision_id: string | null
+  thread_id: string | null
+  issue_key: string | null
+  decision: string | null
+  candidate_id: string | null
+  corrected_value: string | null
+  corrected_unit: string | null
+  expected_revision: number | null
+  result_revision: number | null
+  issue_status: string | null
+  occurrence: number | null
+  fact_id: string | null
+  actor: string | null
+  created_at: string | null
+  reason_present: boolean
+  reason_digest: string | null
+  evidence_count: number
+}
+
+export interface LocalTraceFact {
+  fact_id: string | null
+  revision: number | null
+  field_code: string | null
+  attribute: string | null
+  caliber: string | null
+  scope: string | null
+  applicable_sku_ids: string[]
+  value: string | null
+  unit: string | null
+  status: string | null
+  confirmed: boolean
+  needs_recheck: boolean
+  decision_id: string | null
+  created_at: string | null
+  evidence_count: number
+}
+
+export interface LocalTraceWait {
+  wait_id: string | null
+  thread_id: string | null
+  task_id: string | null
+  input_generation: number | null
+  checkpoint_id: string | null
+  status: string | null
+  status_label: string | null
+  waiting_reason: string | null
+  slot_released: boolean
+  released_at: string | null
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface LocalTraceReport {
+  tracing_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  product_id: string
+  diagnostics: {
+    diagnostics_enabled: boolean
+    diagnostics_env: string
+    failure_count: number
+    last_error_code: string | null
+    changes_business_decisions: boolean
+    note: string
+  }
+  identity: {
+    batch_ids: string[]
+    task_ids: string[]
+    thread_ids: string[]
+    trace_ids: string[]
+    input_generations: number[]
+    product_id: string | null
+    scope_id: string | null
+  }
+  sources: Array<{ name: string; available: boolean; reason: string | null }>
+  spans: LocalTraceSpan[]
+  timeline: Array<Record<string, unknown>>
+  attempts: LocalTraceAttempt[]
+  model_attempts: LocalTraceAttempt[]
+  pause: {
+    available: boolean
+    reason: string | null
+    waits: LocalTraceWait[]
+    latest_wait_id: string | null
+    latest_waiting_reason: string | null
+    latest_status: string | null
+  }
+  resumes: {
+    waits: LocalTraceWait[]
+    requests: Array<Record<string, unknown>>
+    history: Array<Record<string, unknown>>
+  }
+  reviews: {
+    decisions: LocalTraceDecision[]
+    facts: LocalTraceFact[]
+    issue_states: Array<Record<string, unknown>>
+    observations: Array<Record<string, unknown>>
+    intents: Array<Record<string, unknown>>
+  }
+  evidence: LocalTraceEvidence[]
+  threads: Array<Record<string, unknown>>
+  time: LocalTraceTime
+  cost: LocalTraceCostSummary
+  delivery: LocalTraceDelivery
+  redaction: {
+    categories: Record<string, number>
+    labels: Record<string, string>
+    note: string
+  }
+  guarantees: Record<string, unknown>
+  untested: Array<{ item: string; reason: string }>
+}
+
+export interface LocalTraceRecordOutcome {
+  ok: boolean
+  status: number
+  data: {
+    recorded?: boolean
+    span_id?: string | null
+    reason?: string | null
+    redaction?: Record<string, number>
+    diagnostics?: Record<string, unknown>
+    guarantees?: Record<string, unknown>
+  }
+}
+
+// 记录一条跨度：观测台只写自己的表；诊断关闭或存储不可用时 recorded 为假，仍返回 200。
+export async function recordLocalTraceSpan(params: {
+  csrfToken: string
+  kind: string
+  name: string
+  status: string
+  startedAt: string
+  endedAt?: string | null
+  spanId?: string | null
+  traceId?: string | null
+  parentSpanId?: string | null
+  productId?: string | null
+  batchId?: string | null
+  taskId?: string | null
+  threadId?: string | null
+  attempt?: number | null
+  waitKind?: string | null
+  errorCode?: string | null
+  errorCategory?: string | null
+  requestId?: string | null
+  model?: string | null
+  modelVersion?: string | null
+  templateVersion?: string | null
+  outputContractVersion?: string | null
+  usage?: Record<string, unknown> | null
+  unitPrice?: Record<string, unknown> | null
+  billed?: Record<string, unknown> | null
+  mode?: string | null
+  capability?: string | null
+  finishReason?: string | null
+  detail?: Record<string, unknown> | null
+}): Promise<LocalTraceRecordOutcome> {
+  const response = await fetch('/api/v1/local-traces/spans', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      kind: params.kind,
+      name: params.name,
+      status: params.status,
+      started_at: params.startedAt,
+      ended_at: params.endedAt ?? null,
+      span_id: params.spanId ?? null,
+      trace_id: params.traceId ?? null,
+      parent_span_id: params.parentSpanId ?? null,
+      product_id: params.productId ?? null,
+      batch_id: params.batchId ?? null,
+      task_id: params.taskId ?? null,
+      thread_id: params.threadId ?? null,
+      attempt: params.attempt ?? 1,
+      wait_kind: params.waitKind ?? null,
+      error_code: params.errorCode ?? null,
+      error_category: params.errorCategory ?? null,
+      request_id: params.requestId ?? null,
+      model: params.model ?? null,
+      model_version: params.modelVersion ?? null,
+      template_version: params.templateVersion ?? null,
+      output_contract_version: params.outputContractVersion ?? null,
+      usage: params.usage ?? null,
+      unit_price: params.unitPrice ?? null,
+      billed: params.billed ?? null,
+      mode: params.mode ?? null,
+      capability: params.capability ?? null,
+      finish_reason: params.finishReason ?? null,
+      detail: params.detail ?? null,
+    }),
+  })
+  let payload: LocalTraceRecordOutcome['data'] = {}
+  try {
+    payload = (await response.json()) as LocalTraceRecordOutcome['data']
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+// 纯读端点：不带 Idempotency-Key，也不冻结首次响应；补录跨度后重读拿到最新报告。
+export async function fetchLocalTrace(params: {
+  productId: string
+  taskId?: string | null
+  batchId?: string | null
+  threadId?: string | null
+  traceId?: string | null
+  limit?: number | null
+}): Promise<{ ok: boolean; status: number; data: LocalTraceReport }> {
+  const query = new URLSearchParams()
+  if (params.taskId) query.set('task_id', params.taskId)
+  if (params.batchId) query.set('batch_id', params.batchId)
+  if (params.threadId) query.set('thread_id', params.threadId)
+  if (params.traceId) query.set('trace_id', params.traceId)
+  if (params.limit) query.set('limit', String(params.limit))
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  const response = await fetch(
+    `/api/v1/products/${encodeURIComponent(params.productId)}/local-trace${suffix}`,
+    {
+      method: 'GET',
+      headers: { accept: 'application/json' },
+      credentials: 'same-origin',
+      cache: 'no-store',
+    },
+  )
+  let payload = {} as LocalTraceReport
+  try {
+    payload = (await response.json()) as LocalTraceReport
+  } catch {
+    payload = {} as LocalTraceReport
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchLocalTraceHealth(): Promise<{
+  ok: boolean
+  status: number
+  data: Record<string, unknown>
+}> {
+  const response = await fetch('/api/v1/local-traces/health', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload: Record<string, unknown> = {}
+  try {
+    payload = (await response.json()) as Record<string, unknown>
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
