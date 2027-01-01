@@ -154,6 +154,7 @@ from . import (
     demo_samples,
     draft_csv,
     evidence_review,
+    experiment_comparison,
     experiment_report,
     extractions,
     human_resume,
@@ -9437,6 +9438,91 @@ def read_experiment_report_catalogue(request: Request) -> Response:
             "auxiliary_scoring": experiment_report.auxiliary_scoring_status(),
             "untested": [dict(item) for item in experiment_report.UNTESTED_ITEMS],
             "guarantees": experiment_report._guarantees(),
+        },
+        200,
+    )
+
+
+# --- 按样本比较两次实验（任务 51，只读对比） ----------------------------
+
+EXPERIMENT_COMPARISON_PATH = "/api/v1/experiment-comparisons"
+
+
+class ExperimentComparisonRequest(BaseModel):
+    """对比入口：只接受两份运行报告对象，不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    left: dict
+    right: dict
+    comparison_id: str | None = None
+
+
+@app.post(EXPERIMENT_COMPARISON_PATH)
+def create_experiment_comparison_endpoint(
+    payload: ExperimentComparisonRequest, request: Request
+) -> Response:
+    """按稳定样本身份比较两份运行报告。
+
+    本端点**不接幂等存储**：对比是即时汇总，幂等会把首次响应固化，换一份报告重发会拿到
+    过期的结论。仓库里没有持久化的运行记录存储，两份报告都由调用方提供；本端点不执行
+    任何实验，也不写任何业务记录。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    comparison_id = (payload.comparison_id or "").strip() or None
+    if comparison_id is not None and len(comparison_id) > experiment_comparison.MAX_ID_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        body = experiment_comparison.compare_runs(
+            payload.left,
+            payload.right,
+            comparison_id=comparison_id,
+        )
+    except experiment_comparison.ExperimentComparisonError:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    LOGGER.info(
+        "experiment comparison summarized (id=%s, paired=%s, status=%s)",
+        body["comparison_id"],
+        body["pairing"]["counts"]["paired"],
+        body["conclusion"]["status"],
+    )
+    return _json(body, 200)
+
+
+@app.get(EXPERIMENT_COMPARISON_PATH + "/catalogue")
+def read_experiment_comparison_catalogue(request: Request) -> Response:
+    """对比维度、硬性违规目录与结构性保证；只读，不执行任何实验。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(
+        {
+            "comparison_version": experiment_comparison.COMPARISON_VERSION,
+            "capability": experiment_comparison.CAPABILITY,
+            "mode": experiment_comparison.MODE,
+            "conditions": experiment_comparison.condition_catalogue(),
+            "hard_violations": experiment_comparison.hard_violation_catalogue(),
+            "run_modes": [
+                {"mode": name, "label": experiment_comparison.MODE_LABELS[name]}
+                for name in sorted(experiment_comparison.VALID_RUN_MODES)
+            ],
+            "sample_statuses": [
+                {"status": name, "label": experiment_comparison.SAMPLE_STATUS_LABELS[name]}
+                for name in sorted(experiment_comparison.VALID_SAMPLE_STATUSES)
+            ],
+            "run_store": {
+                "available": False,
+                "reason": "仓库里没有持久化的运行记录存储；对比只接受调用方提供的两份报告对象。",
+            },
+            "untested": [dict(item) for item in experiment_comparison.UNTESTED_ITEMS],
+            "guarantees": experiment_comparison.guarantees(),
         },
         200,
     )
