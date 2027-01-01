@@ -1,0 +1,26 @@
+# 浏览器回归用的 Compose 叠加层：只发布 web 一个宿主端口，数据库与 API 不对外。
+#
+# - db / api 撤销宿主端口发布（!reset []），并留在 internal 网络里 —— 容器侧
+#   在结构上无法发起任何外部请求（与 #54 的空库迁移检查同一做法）。
+# - web 额外接入一个普通桥接网络 `edge`，只用来把页面发布到 127.0.0.1 的
+#   一次性端口，供本机 Playwright 驱动真实页面。
+# - 不使用特权模式、宿主网络、宿主 IPC/PID、额外能力、设备映射或项目外挂载。
+services:
+  db:
+    ports: !reset []
+  api:
+    ports: !reset []
+  web:
+    networks:
+      - default
+      - edge
+    ports: !override
+      - target: 5173
+        published: "${LISTAI_BROWSER_WEB_PORT}"
+        host_ip: 127.0.0.1
+        protocol: tcp
+
+networks:
+  default:
+    internal: true
+  edge: {}
