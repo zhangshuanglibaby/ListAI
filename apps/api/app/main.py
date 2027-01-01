@@ -159,6 +159,7 @@ from . import (
     text_candidates,
     understanding_workflow,
     vector_retrieval,
+    verified_download,
     vision_candidates,
     workspace,
 )
@@ -1292,6 +1293,14 @@ def reset_demo_endpoint(
     except reimport_diff.ReimportStoreError:
         LOGGER.error("reset: reimport storage unavailable (scope=%s)", demo.scope_id)
         impact["reimport_ledgers"] = 0
+
+    # 回读报告、成功下载记录与已交付文件同样只限定在该演示实例范围内；
+    # 存储不可用不影响其他清理，其他实例与普通范围不受影响。
+    try:
+        impact["verified_downloads"] = verified_download.delete_scope_data(demo.scope_id)
+    except verified_download.VerifiedDownloadStoreError:
+        LOGGER.error("reset: verified download storage unavailable (scope=%s)", demo.scope_id)
+        impact["verified_downloads"] = 0
 
     # 只清理该范围内未被引用的暂存文件；共享内容与其他范围不受影响。
     impact.update(_assets_impact(demo.scope_id, execute=True))
@@ -6965,6 +6974,165 @@ def read_export_endpoint(
         return _draft_csv_unavailable()
     except (TypeError, ValueError):
         return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _json(outcome.body, 200)
+
+
+# --- 回读校验、历史下载与失败恢复（任务 33） ---------------------------
+
+EXPORTS_READBACK_PATH = EXPORTS_PATH + "/{export_id}/readback"
+EXPORTS_DOWNLOAD_PATH = EXPORTS_PATH + "/{export_id}/download"
+DOWNLOADS_PATH = "/api/v1/downloads"
+READBACK_NAMESPACE = "exports:readback"
+
+
+class ExportReadbackRequest(BaseModel):
+    """触发回读校验的请求体；只接受范围标识，不接受任何内容、金额或路径字段。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+
+
+def _verified_download_unavailable() -> Response:
+    LOGGER.error("verified download rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(EXPORTS_READBACK_PATH)
+def create_export_readback_endpoint(
+    export_id: str, payload: ExportReadbackRequest, request: Request
+) -> Response:
+    """回读校验 → 交付前重查批准与版本 → 同卷原子改名 → 登记成功。
+
+    本端点**只能由人工 admin 会话触发**（会话 + 来源校验 + CSRF + 幂等键）；
+    助手没有回读或下载命令。未通过回读前不提供下载入口。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{READBACK_NAMESPACE}:{scope_value}:{export_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = verified_download.deliver(
+            scope_id=scope_value,
+            export_id=export_id,
+            idempotency_key=idem_key,
+            actor="admin",
+        )
+    except verified_download.VerifiedDownloadStoreError:
+        return _verified_download_unavailable()
+    except draft_csv.DraftCsvStoreError:
+        return _verified_download_unavailable()
+    except claim_review.ClaimReviewStoreError:
+        return _verified_download_unavailable()
+    except listing_revisions.RevisionStoreError:
+        return _verified_download_unavailable()
+    except evidence_review.ReviewStoreError:
+        return _verified_download_unavailable()
+    except listings.ListingStoreError:
+        return _verified_download_unavailable()
+    except product_images.ImageStoreError:
+        return _verified_download_unavailable()
+    except assets.AssetStoreError:
+        return _verified_download_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.get(EXPORTS_READBACK_PATH)
+def read_export_readback_endpoint(
+    export_id: str, request: Request, scope_id: str | None = None, limit: int | None = None
+) -> Response:
+    """单条导出的回读报告、排除原因与交付状态；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    try:
+        outcome = verified_download.read_readback(
+            scope_id=_task_scope(scope_id), export_id=export_id, limit=limit
+        )
+    except verified_download.VerifiedDownloadStoreError:
+        return _verified_download_unavailable()
+    except draft_csv.DraftCsvStoreError:
+        return _verified_download_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if not outcome.succeeded:
+        return _json(outcome.body, outcome.status_code)
+    return _json(outcome.body, 200)
+
+
+@app.get(EXPORTS_DOWNLOAD_PATH)
+def download_export_endpoint(
+    export_id: str, request: Request, scope_id: str | None = None
+) -> Response:
+    """受控下载：只认数据库里的成功记录，且必须重新计算摘要并与登记摘要一致。
+
+    响应是附件流，**不含存储键、磁盘地址或任何外链**；未通过回读、摘要不符或缺件时
+    一律不返回附件。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    try:
+        outcome = verified_download.download(
+            scope_id=_task_scope(scope_id), export_id=export_id
+        )
+    except verified_download.VerifiedDownloadStoreError:
+        return _verified_download_unavailable()
+    except draft_csv.DraftCsvStoreError:
+        return _verified_download_unavailable()
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    if not outcome.succeeded or outcome.data is None:
+        return _json(outcome.body, outcome.status_code)
+    return Response(
+        content=outcome.data,
+        media_type=outcome.media_type or "text/csv; charset=utf-8",
+        headers={
+            "Content-Disposition": f'attachment; filename="{outcome.filename}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        },
+    )
+
+
+@app.get(DOWNLOADS_PATH)
+def list_downloads_endpoint(
+    request: Request, scope_id: str | None = None, limit: int | None = None
+) -> Response:
+    """成功下载历史：每条关联当时的审批、事实、模板与文件摘要；不含任何磁盘地址。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    try:
+        outcome = verified_download.list_downloads(
+            scope_id=_task_scope(scope_id), limit=limit
+        )
+    except verified_download.VerifiedDownloadStoreError:
+        return _verified_download_unavailable()
+    except (TypeError, ValueError):
+        return _json(INVALID_QUERY_ERROR, 400)
     if not outcome.succeeded:
         return _json(outcome.body, outcome.status_code)
     return _json(outcome.body, 200)
