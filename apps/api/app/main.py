@@ -188,6 +188,7 @@ from . import (
     verified_download,
     vision_candidates,
     workspace,
+    zip_image_import,
 )
 from .db import check_database
 from .login_throttle import login_throttle
@@ -1337,6 +1338,15 @@ def reset_demo_endpoint(
     except verified_download.VerifiedDownloadStoreError:
         LOGGER.error("reset: verified download storage unavailable (scope=%s)", demo.scope_id)
         impact["verified_downloads"] = 0
+
+    # 按货号批量导入的运行记录同样只限定在该演示实例范围内。
+    try:
+        impact["zip_image_import_runs"] = zip_image_import.delete_scope_data(
+            demo.scope_id
+        )
+    except zip_image_import.RunStoreError:
+        LOGGER.error("reset: zip image import storage unavailable (scope=%s)", demo.scope_id)
+        impact["zip_image_import_runs"] = 0
 
     # 只清理该范围内未被引用的暂存文件；共享内容与其他范围不受影响。
     impact.update(_assets_impact(demo.scope_id, execute=True))
@@ -9526,3 +9536,238 @@ def read_experiment_comparison_catalogue(request: Request) -> Response:
         },
         200,
     )
+
+
+# --- 按货号批量导入 ZIP 图片（任务 46） --------------------------------
+
+ZIP_IMAGE_IMPORTS_PATH = "/api/v1/zip-image-imports"
+
+
+class ZipImageImportSelection(BaseModel):
+    """一条显式选择：条目 + 已存在的目标款式与规格。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    entry_id: str = ""
+    product_id: str = ""
+    sku_id: str | None = None
+
+
+class ZipImageImportConfirmRequest(BaseModel):
+    """确认建立关联的请求体；必须逐条显式给出目标。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    selections: list[ZipImageImportSelection] = []
+    expected_revision: int | None = None
+    scope_id: str | None = None
+
+
+class ZipImageImportCancelRequest(BaseModel):
+    """取消一次预览的请求体。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+
+
+@app.post(ZIP_IMAGE_IMPORTS_PATH + "/preview")
+async def preview_zip_image_import_endpoint(request: Request) -> Response:
+    """上传按货号组织的本地图片包，生成匹配清单；不建立任何关联。
+
+    结构性闸门命中时整包拒绝且不暂存任何内容；本模块从不新增商品或规格。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    body_budget = zip_image_import.MAX_ARCHIVE_BYTES + assets.MULTIPART_OVERHEAD_BYTES
+    declared_length = (request.headers.get("content-length") or "").strip()
+    if declared_length.isdigit() and int(declared_length) > body_budget:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+
+    content_type = request.headers.get("content-type") or ""
+    if not content_type.lower().startswith("multipart/form-data"):
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    try:
+        body = await assets.read_request_body(
+            request, body_budget, assets.READ_DEADLINE_SECONDS
+        )
+    except assets.AssetTooLarge:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+    except assets.AssetReadTimeout:
+        return _json(ASSET_READ_TIMEOUT_ERROR, 408)
+    except Exception:  # noqa: BLE001 - 读取失败按请求格式不正确处理
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    try:
+        parts = assets.parse_multipart(body, content_type)
+    except assets.AssetTooLarge:
+        return _json(ASSET_TOO_LARGE_ERROR, 413)
+    except assets.InvalidMultipart:
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    file_part = None
+    fields: dict[str, str] = {}
+    for part in parts:
+        if part.name == "file" and part.is_file:
+            if file_part is None:
+                file_part = part
+        elif part.filename is None:
+            fields[part.name] = part.data.decode("utf-8", errors="replace")
+
+    if file_part is None:
+        return _json(INVALID_REQUEST_ERROR, 400)
+
+    scope_value = (fields.get("scope_id") or "").strip() or NORMAL_SCOPE_ID
+    if not assets.is_valid_scope_id(scope_value):
+        return _json(INVALID_REQUEST_ERROR, 400)
+    supplier_value = (fields.get("supplier_id") or "").strip() or None
+
+    archive = file_part.data
+    fingerprint = _fingerprint(
+        ZIP_IMAGE_IMPORTS_PATH + ":preview",
+        {
+            "digest": assets.compute_digest(archive),
+            "scope_id": scope_value,
+            "supplier_id": supplier_value,
+        },
+    )
+    replay = _task_replay(ZIP_IMAGE_IMPORTS_PATH + ":preview", idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        body_payload = zip_image_import.preview_archive(
+            archive, scope_value, supplier_value
+        )
+    except zip_image_import.ArchiveRejected as exc:
+        LOGGER.info("zip image import rejected (reason=%s)", exc.reason)
+        return _json(exc.to_payload(), 422)
+    except zip_image_import.SelectionError as exc:
+        return _json({"code": exc.reason, "message": exc.message}, 422)
+    except zip_image_import.RunStoreError:
+        LOGGER.error("zip image import failed: run storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except Exception:  # noqa: BLE001 - 统一按存储不可用处理，不泄漏细节
+        LOGGER.error("zip image import failed: unexpected failure")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _task_finish(
+        ZIP_IMAGE_IMPORTS_PATH + ":preview", idem_key, fingerprint, 200, body_payload
+    )
+
+
+@app.post(ZIP_IMAGE_IMPORTS_PATH + "/{run_id}/confirm")
+def confirm_zip_image_import_endpoint(
+    run_id: str,
+    payload: ZipImageImportConfirmRequest,
+    request: Request,
+) -> Response:
+    """按操作员显式给出的目标建立图片关联；失败时补偿删除本次新建的关联。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{ZIP_IMAGE_IMPORTS_PATH}:confirm:{scope_value}:{run_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    selections = [
+        {
+            "entry_id": item.entry_id,
+            "product_id": item.product_id,
+            "sku_id": item.sku_id,
+        }
+        for item in payload.selections
+    ]
+
+    try:
+        body_payload = zip_image_import.confirm_run(
+            scope_value, run_id, selections, payload.expected_revision
+        )
+    except zip_image_import.RunNotFound as exc:
+        return _json({"code": exc.reason, "message": exc.message}, 404)
+    except zip_image_import.RunStateError as exc:
+        return _json({"code": exc.reason, "message": exc.message}, 409)
+    except zip_image_import.SelectionError as exc:
+        return _json({"code": exc.reason, "message": exc.message}, 422)
+    except zip_image_import.ApplyFailed as exc:
+        LOGGER.warning("zip image import apply failed (run=%s)", run_id)
+        return _json({"code": exc.reason, "message": exc.message, **exc.report}, 409)
+    except zip_image_import.RunStoreError:
+        LOGGER.error("zip image import confirm failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except Exception:  # noqa: BLE001 - 统一按存储不可用处理，不泄漏细节
+        LOGGER.error("zip image import confirm failed: unexpected failure")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _task_finish(namespace, idem_key, fingerprint, 200, body_payload)
+
+
+@app.post(ZIP_IMAGE_IMPORTS_PATH + "/{run_id}/cancel")
+def cancel_zip_image_import_endpoint(
+    run_id: str,
+    payload: ZipImageImportCancelRequest,
+    request: Request,
+) -> Response:
+    """取消一次预览：只回收本次运行新建且仍未被引用的暂存内容。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{ZIP_IMAGE_IMPORTS_PATH}:cancel:{scope_value}:{run_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        body_payload = zip_image_import.cancel_run(scope_value, run_id)
+    except zip_image_import.RunNotFound as exc:
+        return _json({"code": exc.reason, "message": exc.message}, 404)
+    except zip_image_import.RunStateError as exc:
+        return _json({"code": exc.reason, "message": exc.message}, 409)
+    except zip_image_import.RunStoreError:
+        LOGGER.error("zip image import cancel failed: storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except Exception:  # noqa: BLE001 - 统一按存储不可用处理，不泄漏细节
+        LOGGER.error("zip image import cancel failed: unexpected failure")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    return _task_finish(namespace, idem_key, fingerprint, 200, body_payload)
+
+
+@app.get(ZIP_IMAGE_IMPORTS_PATH + "/catalogue")
+def read_zip_image_import_catalogue(request: Request) -> Response:
+    """上限、格式白名单、原因码与结构性保证；只读。"""
+    _token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(zip_image_import.catalogue(), 200)

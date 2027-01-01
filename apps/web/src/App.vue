@@ -13,6 +13,7 @@ import ExperimentReportPanel from './ExperimentReportPanel.vue'
 import ExperimentComparisonPanel from './ExperimentComparisonPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
+import ZipImageImportPanel from './ZipImageImportPanel.vue'
 import ReimportDiffPanel from './ReimportDiffPanel.vue'
 import ProductImagePanel from './ProductImagePanel.vue'
 import AttributeDraftPanel from './AttributeDraftPanel.vue'
@@ -2132,6 +2133,12 @@ onMounted(() => {
             <ImportConfirmPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
+            />
+
+            <ZipImageImportPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :products="productItems"
             />
 
             <ReimportDiffPanel
