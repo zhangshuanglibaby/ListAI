@@ -174,6 +174,7 @@ from . import (
     products,
     reimport_diff,
     retrieval,
+    retrieval_evaluation,
     skus,
     supplier_links,
     suppliers,
@@ -9040,6 +9041,84 @@ def list_product_evaluation_cases(request: Request) -> Response:
             "cases": product_evaluation.case_catalogue(),
             "untested": [dict(item) for item in product_evaluation.UNTESTED_ITEMS],
             "guarantees": product_evaluation._guarantees(),
+        },
+        200,
+    )
+
+
+# --- 50 题检索与引用评测（任务 42，隔离环境回放） -----------------------
+
+RETRIEVAL_EVALUATION_PATH = "/api/v1/retrieval-evaluations"
+
+
+class RetrievalEvaluationRequest(BaseModel):
+    """评测入口：只接受题目与策略筛选，不接受任何范围标识，也不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question_ids: list[str] | None = None
+    strategy_ids: list[str] | None = None
+    run_id: str | None = None
+
+
+@app.post(RETRIEVAL_EVALUATION_PATH)
+def create_retrieval_evaluation_endpoint(
+    payload: RetrievalEvaluationRequest, request: Request
+) -> Response:
+    """在隔离环境里回放 50 道题与三种核心检索策略；不读取也不写入任何普通业务数据。
+
+    本端点**不接受范围标识**：语料、题目与标注全部来自评测台自建夹具。纯回放端点不接
+    ``_task_replay`` / ``_task_finish``：幂等存储会把首次响应固化，重跑会拿到过期的判分。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    run_id = (payload.run_id or "").strip() or None
+    if run_id is not None and len(run_id) > retrieval_evaluation.MAX_ID_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        report = retrieval_evaluation.run_evaluation(
+            run_id=run_id,
+            question_ids=payload.question_ids,
+            strategy_ids=payload.strategy_ids,
+        )
+    except retrieval_evaluation.EvaluationRequestError:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    except retrieval_evaluation.EvaluationDatasetError:
+        LOGGER.error("retrieval evaluation refused: dataset is not self-consistent")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "retrieval evaluation replayed (run=%s, questions=%s, passed=%s)",
+        report["run_id"],
+        report["dataset"]["question_count"],
+        report["run_passed"],
+    )
+    return _json(report, 200)
+
+
+@app.get(RETRIEVAL_EVALUATION_PATH + "/questions")
+def list_retrieval_evaluation_questions(request: Request) -> Response:
+    """读取 50 道题的完整标注、策略表与语料快照；只读，不回放，也不接触任何业务数据。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(
+        {
+            "evaluation_version": retrieval_evaluation.EVALUATION_VERSION,
+            "capability": retrieval_evaluation.CAPABILITY,
+            "mode": retrieval_evaluation.MODE,
+            "dataset_version": retrieval_evaluation.DATASET_VERSION,
+            "corpus_version": retrieval_evaluation.CORPUS_VERSION,
+            "strategies": retrieval_evaluation.strategy_catalogue(),
+            "questions": retrieval_evaluation.question_catalogue(),
+            "corpus": retrieval_evaluation.corpus_catalogue(),
+            "untested": [dict(item) for item in retrieval_evaluation.UNTESTED_ITEMS],
+            "guarantees": retrieval_evaluation._guarantees(),
         },
         200,
     )

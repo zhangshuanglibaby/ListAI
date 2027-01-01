@@ -7352,3 +7352,311 @@ export async function fetchProductEvaluationCases(): Promise<ProductEvaluationCa
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- 50 题检索与引用评测（#42，隔离环境回放） ---------------------------
+
+export interface RetrievalEvaluationRatio {
+  numerator: number
+  denominator: number
+  rate: number | null
+}
+
+export interface RetrievalEvaluationRetrieval {
+  question_count: number
+  recall_at_5: RetrievalEvaluationRatio
+  precision_at_k: RetrievalEvaluationRatio
+  mrr: RetrievalEvaluationRatio
+  ndcg: RetrievalEvaluationRatio
+}
+
+export interface RetrievalEvaluationRefusal {
+  correct_refusal: RetrievalEvaluationRatio
+  false_refusal: RetrievalEvaluationRatio
+}
+
+export interface RetrievalEvaluationCitation {
+  accuracy: RetrievalEvaluationRatio
+  coverage: RetrievalEvaluationRatio
+  given_citation_count: number
+  valid_citation_count: number
+  required_claim_count: number
+  supported_required_claim_count: number
+}
+
+export interface RetrievalEvaluationAggregate {
+  question_count: number
+  answerable_count: number
+  unanswerable_count: number
+  empty_result_count: number
+  deviation_count: number
+  retrieval: RetrievalEvaluationRetrieval
+  refusal: RetrievalEvaluationRefusal
+  citation: RetrievalEvaluationCitation
+}
+
+export interface RetrievalEvaluationStrategyMetrics {
+  strategy_id: string
+  experiment: string
+  label: string
+  status: string
+  evidence: string | null
+  measured: RetrievalEvaluationAggregate | null
+  degraded: RetrievalEvaluationAggregate | null
+  degraded_question_ids: string[]
+  hybrid_hits: RetrievalEvaluationRatio | null
+  untested_reason: string
+}
+
+export interface RetrievalEvaluationRejection {
+  claim_id: string
+  chunk_id: string
+  code: string
+  message: string
+  detail?: string
+}
+
+export interface RetrievalEvaluationDegradation {
+  path: string
+  code: string
+  message: string
+}
+
+export interface RetrievalEvaluationResult {
+  question_id: string
+  text: string
+  category: string
+  category_label: string
+  language: string
+  strategy_id: string
+  strategy_label: string
+  answerable: boolean
+  human_check: string
+  annotation_version: string
+  counted: boolean
+  degraded: boolean
+  degradation: RetrievalEvaluationDegradation | null
+  counted_as_hybrid_hit: boolean
+  candidate_count: number
+  visible_count: number
+  visible_source: string
+  ranking: string[]
+  visible: string[]
+  relevant: Array<{ chunk_id: string; grade: number }>
+  retrieval_applicable: boolean
+  hit_ranks: Record<string, number>
+  missed_chunks: string[]
+  low_rank_chunks: string[]
+  recall_at_5: RetrievalEvaluationRatio | null
+  precision_at_k: (RetrievalEvaluationRatio & { k: number }) | null
+  reciprocal_rank: number | null
+  ndcg: number | null
+  answer_status: string
+  given_citation_count: number
+  valid_citation_count: number
+  rejected_citations: RetrievalEvaluationRejection[]
+  required_claim_count: number
+  supported_required_claim_count: number
+  attributions: string[]
+  verdict: string
+  cost: { known: boolean; amount: number | null; currency: string | null; reason: string }
+  latency: { known: boolean; p50_ms: number | null; p95_ms: number | null; reason: string }
+}
+
+export interface RetrievalEvaluationFailure {
+  question_id: string
+  strategy_id: string
+  category: string
+  answerable: boolean
+  attributions: string[]
+  ranking: string[]
+  visible: string[]
+  relevant: Array<{ chunk_id: string; grade: number }>
+  missed_chunks: string[]
+  low_rank_chunks: string[]
+  rejected_citations: RetrievalEvaluationRejection[]
+  degradation: RetrievalEvaluationDegradation | null
+}
+
+export interface RetrievalEvaluationSelfCheck {
+  question_id: string
+  fixed_ranking: Record<string, Record<string, unknown>>
+  fixed_ranking_ok: boolean
+  wrong_citation: Record<string, unknown>
+  price_inference_blocked: boolean
+  empty_result: Record<string, unknown>
+  keyword_degradation: Record<string, unknown>
+  annotation_independence: { digest_before: string; digest_after: string; equal: boolean }
+  untested_strategies_never_scored: boolean
+  question_distribution: { counts: Record<string, number>; expected: Record<string, number>; ok: boolean }
+  passed: boolean
+}
+
+export interface RetrievalEvaluationReport {
+  evaluation_version: string
+  capability: string
+  mode: string
+  run_id: string
+  corpus: {
+    version: string
+    digest: string
+    chunk_count: number
+    document_count: number
+    visible_chunk_count: number
+    visible_char_count: number
+    filtered_out_chunk_ids: string[]
+  }
+  filters: Record<string, string | null>
+  dataset: {
+    version: string
+    digest: string
+    question_count: number
+    category_counts: Record<string, number>
+    verified_count: number
+    pending_count: number
+  }
+  experiment: Record<string, unknown>
+  execution: {
+    replay: { status: string; question_count: number; strategy_ids: string[]; note: string }
+    live: { status: string; question_count: number; strategy_ids: string[]; reason: string }
+  }
+  strategies: RetrievalEvaluationStrategySpec[]
+  metrics: Record<string, RetrievalEvaluationStrategyMetrics>
+  results: RetrievalEvaluationResult[]
+  failures: RetrievalEvaluationFailure[]
+  untested: Array<{ item: string; reason: string }>
+  excluded: { pending_questions: string[]; filtered_out_chunk_ids: string[] }
+  guarantees: Record<string, unknown>
+  self_check: RetrievalEvaluationSelfCheck
+  run_passed: boolean
+}
+
+export interface RetrievalEvaluationStrategySpec {
+  strategy_id: string
+  experiment: string
+  label: string
+  status: string
+  paths: string[]
+  params: Record<string, unknown>
+  untested_reason: string
+}
+
+export interface RetrievalEvaluationQuestionSpec {
+  question_id: string
+  text: string
+  category: string
+  category_label: string
+  language: string
+  notes: string
+  answerable: boolean
+  relevant_chunks: Array<{
+    chunk_id: string
+    grade: number
+    document_title: string
+    parent_section: string
+    source_label: string
+  }>
+  required_claims: Array<{
+    claim_id: string
+    statement: string
+    source_type: string
+    source_label: string
+    rule_number: string | null
+    support_terms: string[]
+  }>
+  version_id: string
+  human_check: string
+  human_note: string
+}
+
+export interface RetrievalEvaluationChunkSpec {
+  chunk_id: string
+  document_id: string
+  document_title: string
+  version_id: string
+  version_label: string
+  chunk_index: number
+  parent_section: string
+  content: string
+  language: string
+  source_type: string
+  source_label: string
+  rule_number: string | null
+  term: string | null
+  platform: string | null
+  market: string | null
+  category: string | null
+  access_scope: string
+  active: boolean
+  visible: boolean
+  document_instructions: string[]
+}
+
+export interface RetrievalEvaluationResultEnvelope {
+  ok: boolean
+  status: number
+  data: RetrievalEvaluationReport
+}
+
+export interface RetrievalEvaluationCatalogue {
+  ok: boolean
+  status: number
+  data: {
+    evaluation_version?: string
+    capability?: string
+    mode?: string
+    dataset_version?: string
+    corpus_version?: string
+    strategies?: RetrievalEvaluationStrategySpec[]
+    questions?: RetrievalEvaluationQuestionSpec[]
+    corpus?: RetrievalEvaluationChunkSpec[]
+    untested?: Array<{ item: string; reason: string }>
+    guarantees?: Record<string, unknown>
+  }
+}
+
+// 纯回放端点：不带 Idempotency-Key，也不冻结首次响应；每次重跑都重新判分。
+export async function runRetrievalEvaluation(params: {
+  csrfToken: string
+  questionIds?: string[] | null
+  strategyIds?: string[] | null
+  runId?: string | null
+}): Promise<RetrievalEvaluationResultEnvelope> {
+  const response = await fetch('/api/v1/retrieval-evaluations', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      question_ids: params.questionIds ?? null,
+      strategy_ids: params.strategyIds ?? null,
+      run_id: params.runId ?? null,
+    }),
+  })
+  let payload = {} as RetrievalEvaluationReport
+  try {
+    payload = (await response.json()) as RetrievalEvaluationReport
+  } catch {
+    payload = {} as RetrievalEvaluationReport
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchRetrievalEvaluationQuestions(): Promise<RetrievalEvaluationCatalogue> {
+  const response = await fetch('/api/v1/retrieval-evaluations/questions', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload: RetrievalEvaluationCatalogue['data'] = {}
+  try {
+    payload = (await response.json()) as RetrievalEvaluationCatalogue['data']
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
