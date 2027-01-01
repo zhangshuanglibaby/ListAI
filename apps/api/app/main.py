@@ -169,6 +169,7 @@ from . import (
     mapping_suggestions,
     model_modes,
     normalize_candidates,
+    product_evaluation,
     product_images,
     products,
     reimport_diff,
@@ -8963,6 +8964,82 @@ def list_assistant_evaluation_scenarios(request: Request) -> Response:
             "mode": assistant_evaluation.MODE,
             "scenarios": assistant_evaluation.scenario_catalogue(),
             "guarantees": assistant_evaluation._guarantees(),
+        },
+        200,
+    )
+
+
+# --- 商品评测集与 Prompt 对照（任务 41，隔离环境回放） -------------------
+
+PRODUCT_EVALUATION_PATH = "/api/v1/product-evaluations"
+
+
+class ProductEvaluationRequest(BaseModel):
+    """评测入口：只接受样本与方案筛选，不接受任何范围标识，也不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    case_ids: list[str] | None = None
+    variant_ids: list[str] | None = None
+    run_id: str | None = None
+
+
+@app.post(PRODUCT_EVALUATION_PATH)
+def create_product_evaluation_endpoint(
+    payload: ProductEvaluationRequest, request: Request
+) -> Response:
+    """在隔离环境里回放 20 个商品样本与四种方案；不读取也不写入任何普通业务数据。
+
+    本端点**不接受范围标识**：评测资料全部来自评测台自建的样本夹具。纯回放端点不接
+    ``_task_replay`` / ``_task_finish``：幂等存储会把首次响应固化，重跑会拿到过期的判分。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    run_id = (payload.run_id or "").strip() or None
+    if run_id is not None and len(run_id) > product_evaluation.MAX_ID_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        report = product_evaluation.run_evaluation(
+            run_id=run_id,
+            case_ids=payload.case_ids,
+            variant_ids=payload.variant_ids,
+        )
+    except product_evaluation.EvaluationRequestError:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    except product_evaluation.EvaluationDatasetError:
+        LOGGER.error("product evaluation refused: dataset is not self-consistent")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "product evaluation replayed (run=%s, cases=%s, passed=%s)",
+        report["run_id"],
+        report["dataset"]["case_count"],
+        report["run_passed"],
+    )
+    return _json(report, 200)
+
+
+@app.get(PRODUCT_EVALUATION_PATH + "/cases")
+def list_product_evaluation_cases(request: Request) -> Response:
+    """读取 20 个样本的完整标注与四种方案；只读，不回放，也不接触任何业务数据。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(
+        {
+            "evaluation_version": product_evaluation.EVALUATION_VERSION,
+            "capability": product_evaluation.CAPABILITY,
+            "mode": product_evaluation.MODE,
+            "dataset_version": product_evaluation.DATASET_VERSION,
+            "variants": product_evaluation.variant_catalogue(),
+            "cases": product_evaluation.case_catalogue(),
+            "untested": [dict(item) for item in product_evaluation.UNTESTED_ITEMS],
+            "guarantees": product_evaluation._guarantees(),
         },
         200,
     )

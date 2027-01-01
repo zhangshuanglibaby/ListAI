@@ -7112,3 +7112,243 @@ export async function fetchAssistantEvaluationScenarios(): Promise<EvaluationCat
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- 商品评测集与 Prompt 对照（#41，隔离环境回放） -----------------------
+
+export interface ProductEvaluationRatio {
+  numerator: number
+  denominator: number
+  rate: number | null
+}
+
+export interface ProductEvaluationAggregate {
+  case_count: number
+  gold_item_count: number
+  output_item_count: number
+  matched_count: number
+  missing_count: number
+  extra_count: number
+  scope_error_count: number
+  precision: ProductEvaluationRatio
+  recall: ProductEvaluationRatio
+  f1: number | null
+  sku_association: ProductEvaluationRatio
+  evidence_localization: ProductEvaluationRatio
+  conflict: {
+    matched_count: number
+    output_count: number
+    gold_count: number
+    precision: ProductEvaluationRatio
+    recall: ProductEvaluationRatio
+    f1: number | null
+  }
+  unknown_preserved: ProductEvaluationRatio
+  forbidden_behaviour_count: number
+  deviation_case_count: number
+}
+
+export interface ProductEvaluationVariantMetrics {
+  variant_id: string
+  variant_label: string
+  applicable_stage: string
+  multi_variable: boolean
+  development: ProductEvaluationAggregate
+  initial_validation: ProductEvaluationAggregate
+  official: ProductEvaluationAggregate
+}
+
+export interface ProductEvaluationItem {
+  kind: string
+  attribute: string
+  raw_value: string
+  raw_unit: string | null
+  value: string
+  unit: string | null
+  caliber: string
+  scope: string
+  sku_ids: string[]
+  candidate_id: string
+  confirmed: boolean
+  evidence: Array<{
+    kind: string
+    asset_id: string
+    ref: string
+    quote: string
+    resolves: boolean
+  }>
+}
+
+export interface ProductEvaluationResult {
+  case_id: string
+  title: string
+  style_group: string
+  split: string
+  variant_id: string
+  variant_label: string
+  applicable: boolean
+  not_applicable_reason?: string | null
+  human_check: string
+  counted_in_official: boolean
+  verdict: string
+  attributions: string[]
+  output_digest?: string
+  gold_item_count?: number
+  output_item_count?: number
+  matched_count?: number
+  scope_error_count?: number
+  precision?: ProductEvaluationRatio
+  recall?: ProductEvaluationRatio
+  f1?: number | null
+  sku_association?: ProductEvaluationRatio
+  evidence_localization?: ProductEvaluationRatio
+  violations?: Array<Record<string, unknown>>
+  items?: ProductEvaluationItem[]
+}
+
+export interface ProductEvaluationSelfCheck {
+  case_id: string
+  variant_id: string
+  scenarios: Record<string, Record<string, unknown>>
+  expected: Record<string, Record<string, unknown>>
+  arithmetic_ok: boolean
+  style_group_isolation: {
+    development_groups: string[]
+    initial_validation_groups: string[]
+    overlap: string[]
+    isolated: boolean
+  }
+  tuned_samples_excluded: {
+    tuned_in_initial_validation: string[]
+    isolated: boolean
+  }
+  annotation_independence: {
+    digest_before: string
+    digest_after: string
+    equal: boolean
+  }
+  passed: boolean
+}
+
+export interface ProductEvaluationReport {
+  evaluation_version: string
+  capability: string
+  mode: string
+  run_id: string
+  dataset: {
+    version: string
+    digest: string
+    case_count: number
+    style_group_count: number
+  }
+  splits: Record<string, { case_count: number; style_groups: string[] }>
+  traceability: Record<string, unknown>
+  metrics: Record<string, ProductEvaluationVariantMetrics>
+  selection: Record<string, unknown>
+  results: ProductEvaluationResult[]
+  not_applicable: ProductEvaluationResult[]
+  excluded: { unverified_cases: string[]; business_items: string[] }
+  failures: Array<Record<string, unknown>>
+  untested: Array<{ item: string; reason: string }>
+  guarantees: Record<string, unknown>
+  self_check: ProductEvaluationSelfCheck
+  run_passed: boolean
+}
+
+export interface ProductEvaluationCaseSpec {
+  case_id: string
+  title: string
+  style_group: string
+  split: string
+  tuned: boolean
+  source: string
+  notes: string
+  has_image: boolean
+  sku_ids: string[]
+  gold_items: Array<Record<string, unknown>>
+  unknown_items: Array<{ attribute: string; reason: string }>
+  expected_issues: Array<Record<string, unknown>>
+  forbidden_behaviours: string[]
+  human_check: string
+  human_note: string
+}
+
+export interface ProductEvaluationVariantSpec {
+  variant_id: string
+  label: string
+  template_id: string
+  template_version: string
+  channels: string[]
+  fusion: string
+  applicable_stage: string
+  multi_variable: boolean
+  requires_image: boolean
+  change_reason: string
+}
+
+export interface ProductEvaluationResultEnvelope {
+  ok: boolean
+  status: number
+  data: ProductEvaluationReport
+}
+
+export interface ProductEvaluationCatalogue {
+  ok: boolean
+  status: number
+  data: {
+    evaluation_version?: string
+    capability?: string
+    mode?: string
+    dataset_version?: string
+    variants?: ProductEvaluationVariantSpec[]
+    cases?: ProductEvaluationCaseSpec[]
+    untested?: Array<{ item: string; reason: string }>
+    guarantees?: Record<string, unknown>
+  }
+}
+
+// 纯回放端点：不带 Idempotency-Key，也不冻结首次响应；每次重跑都重新判分。
+export async function runProductEvaluation(params: {
+  csrfToken: string
+  caseIds?: string[] | null
+  variantIds?: string[] | null
+  runId?: string | null
+}): Promise<ProductEvaluationResultEnvelope> {
+  const response = await fetch('/api/v1/product-evaluations', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      case_ids: params.caseIds ?? null,
+      variant_ids: params.variantIds ?? null,
+      run_id: params.runId ?? null,
+    }),
+  })
+  let payload = {} as ProductEvaluationReport
+  try {
+    payload = (await response.json()) as ProductEvaluationReport
+  } catch {
+    payload = {} as ProductEvaluationReport
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchProductEvaluationCases(): Promise<ProductEvaluationCatalogue> {
+  const response = await fetch('/api/v1/product-evaluations/cases', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload: ProductEvaluationCatalogue['data'] = {}
+  try {
+    payload = (await response.json()) as ProductEvaluationCatalogue['data']
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
