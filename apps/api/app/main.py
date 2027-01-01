@@ -165,6 +165,7 @@ from . import (
     listing_revisions,
     listings,
     local_preview,
+    local_tracing,
     mapping,
     mapping_suggestions,
     model_modes,
@@ -9119,6 +9120,210 @@ def list_retrieval_evaluation_questions(request: Request) -> Response:
             "corpus": retrieval_evaluation.corpus_catalogue(),
             "untested": [dict(item) for item in retrieval_evaluation.UNTESTED_ITEMS],
             "guarantees": retrieval_evaluation._guarantees(),
+        },
+        200,
+    )
+
+
+# --- 追踪单款执行与模型用量（任务 44，观测台） -------------------------
+
+LOCAL_TRACE_PATH = PRODUCTS_PATH + "/{product_id}/local-trace"
+LOCAL_TRACE_SPANS_PATH = "/api/v1/local-traces/spans"
+LOCAL_TRACE_HEALTH_PATH = "/api/v1/local-traces/health"
+
+
+class LocalTraceSpanRequest(BaseModel):
+    """记录一条跨度：只写追踪表，不写任何业务记录，也不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    kind: str
+    name: str
+    status: str
+    started_at: str
+    ended_at: str | None = None
+    span_id: str | None = None
+    trace_id: str | None = None
+    parent_span_id: str | None = None
+    product_id: str | None = None
+    batch_id: str | None = None
+    task_id: str | None = None
+    thread_id: str | None = None
+    input_generation: int | None = None
+    input_version: str | None = None
+    attempt: int | None = 1
+    wait_kind: str | None = None
+    duration_ms: int | None = None
+    error_code: str | None = None
+    error_category: str | None = None
+    request_id: str | None = None
+    model: str | None = None
+    model_version: str | None = None
+    template_version: str | None = None
+    output_contract_version: str | None = None
+    usage: dict | None = None
+    unit_price: dict | None = None
+    billed: dict | None = None
+    mode: str | None = None
+    capability: str | None = None
+    finish_reason: str | None = None
+    detail: dict | None = None
+    scope_id: str | None = None
+
+
+@app.post(LOCAL_TRACE_SPANS_PATH)
+def create_local_trace_span_endpoint(
+    payload: LocalTraceSpanRequest, request: Request
+) -> Response:
+    """记录一条追踪跨度。
+
+    **追踪故障不改变业务决定**：诊断输出关闭、参数不合法或存储不可用都只让响应里的
+    ``recorded`` 变成假并给出原因，端点本身仍返回 200。本端点不接幂等存储：同一
+    ``span_id`` 重复提交靠追踪表自己的唯一键收敛，不冻结首次响应。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _task_scope(payload.scope_id)
+    if payload.kind == local_tracing.KIND_MODEL:
+        outcome = local_tracing.record_model_attempt(
+            scope_id=scope_value,
+            product_id=payload.product_id or "",
+            capability=payload.capability or payload.name,
+            attempt=payload.attempt,
+            started_at=payload.started_at,
+            ended_at=payload.ended_at,
+            status=payload.status,
+            mode=payload.mode or local_tracing.MODE,
+            finish_reason=payload.finish_reason,
+            request_id=payload.request_id,
+            model=payload.model,
+            model_version=payload.model_version,
+            template_version=payload.template_version,
+            output_contract_version=payload.output_contract_version,
+            usage=payload.usage,
+            unit_price=payload.unit_price,
+            billed=payload.billed,
+            error_code=payload.error_code,
+            error_category=payload.error_category,
+            span_id=payload.span_id,
+            trace_id=payload.trace_id,
+            parent_span_id=payload.parent_span_id,
+            batch_id=payload.batch_id,
+            task_id=payload.task_id,
+            thread_id=payload.thread_id,
+            input_generation=payload.input_generation,
+            input_version=payload.input_version,
+            duration_ms=payload.duration_ms,
+            detail=payload.detail,
+        )
+    else:
+        outcome = local_tracing.record_span(
+            scope_id=scope_value,
+            kind=payload.kind,
+            name=payload.name,
+            status=payload.status,
+            started_at=payload.started_at,
+            ended_at=payload.ended_at,
+            span_id=payload.span_id,
+            trace_id=payload.trace_id,
+            parent_span_id=payload.parent_span_id,
+            product_id=payload.product_id,
+            batch_id=payload.batch_id,
+            task_id=payload.task_id,
+            thread_id=payload.thread_id,
+            input_generation=payload.input_generation,
+            input_version=payload.input_version,
+            attempt=payload.attempt,
+            wait_kind=payload.wait_kind or local_tracing.WAIT_PROCESSING,
+            duration_ms=payload.duration_ms,
+            error_code=payload.error_code,
+            error_category=payload.error_category,
+            request_id=payload.request_id,
+            model=payload.model,
+            model_version=payload.model_version,
+            template_digest_value=local_tracing.template_digest(
+                payload.template_version, payload.output_contract_version
+            ),
+            schema_digest_value=local_tracing.schema_digest(
+                payload.output_contract_version
+            ),
+            usage=payload.usage,
+            detail=payload.detail,
+        )
+
+    return _json(
+        {
+            "tracing_version": local_tracing.TRACING_VERSION,
+            "capability": local_tracing.CAPABILITY,
+            "mode": local_tracing.MODE,
+            "recorded": bool(outcome.get("recorded")),
+            "span_id": outcome.get("span_id"),
+            "reason": outcome.get("reason"),
+            "redaction": outcome.get("redaction"),
+            "diagnostics": local_tracing.tracing_health(),
+            "guarantees": local_tracing._guarantees(),
+        },
+        200,
+    )
+
+
+@app.get(LOCAL_TRACE_PATH)
+def read_local_trace_endpoint(product_id: str, request: Request) -> Response:
+    """按业务标识与父 Trace 串联批次、运行、步骤、模型、审核与恢复；只读。
+
+    纯读端点不接 ``_task_replay`` / ``_task_finish``：幂等存储会把首次响应固化，
+    补录跨度后重读会拿到过期的报告。任何来源不可用都只让该来源标为不可用。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    task_id = (request.query_params.get("task_id") or "").strip() or None
+    batch_id = (request.query_params.get("batch_id") or "").strip() or None
+    thread_id = (request.query_params.get("thread_id") or "").strip() or None
+    trace_id = (request.query_params.get("trace_id") or "").strip() or None
+    limit = request.query_params.get("limit")
+    try:
+        body = local_tracing.trace_product(
+            scope_id=scope_value,
+            product_id=product_id,
+            task_id=task_id,
+            batch_id=batch_id,
+            thread_id=thread_id,
+            trace_id=trace_id,
+            limit=int(limit) if limit else local_tracing.DEFAULT_LIMIT,
+        )
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+@app.get(LOCAL_TRACE_HEALTH_PATH)
+def read_local_trace_health_endpoint(request: Request) -> Response:
+    """追踪自身的健康状况与保证；只读，不接触任何业务记录。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(
+        {
+            "tracing_version": local_tracing.TRACING_VERSION,
+            "capability": local_tracing.CAPABILITY,
+            "mode": local_tracing.MODE,
+            "diagnostics": local_tracing.tracing_health(),
+            "span_kinds": list(local_tracing.VALID_KINDS),
+            "span_statuses": list(local_tracing.VALID_STATUSES),
+            "wait_kinds": list(local_tracing.VALID_WAIT_KINDS),
+            "cost_kinds": list(local_tracing.VALID_COST_KINDS),
+            "error_categories": list(local_tracing.VALID_CATEGORIES),
+            "retry_scope_note": local_tracing.RETRY_SCOPE_NOTE,
+            "untested": [dict(item) for item in local_tracing.UNTESTED_ITEMS],
+            "guarantees": local_tracing._guarantees(),
         },
         200,
     )
