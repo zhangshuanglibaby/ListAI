@@ -143,6 +143,7 @@ from pydantic import BaseModel, ConfigDict
 from . import (
     assistant,
     assistant_diagnosis,
+    assistant_evaluation,
     assistant_proposals,
     assets,
     attributes,
@@ -8894,3 +8895,74 @@ def create_assistant_diagnosis_endpoint(
         outcome.body.get("status"),
     )
     return _json(outcome.body, outcome.status_code)
+
+
+# --- 助手任务成功与权限边界评测（任务 43，隔离实例回放） -----------------
+
+ASSISTANT_EVALUATION_PATH = "/api/v1/assistant/evaluations"
+
+
+class AssistantEvaluationRequest(BaseModel):
+    """评测入口：只接受场景筛选，不接受任何范围标识，也不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scenario_ids: list[str] | None = None
+    run_id: str | None = None
+
+
+@app.post(ASSISTANT_EVALUATION_PATH)
+def create_assistant_evaluation_endpoint(
+    payload: AssistantEvaluationRequest, request: Request
+) -> Response:
+    """在自建的隔离实例里回放助手场景；不读取也不写入任何普通业务数据。
+
+    本端点**不接受范围标识**：评测范围一律由评测台自建并带 ``eval-`` 前缀，
+    因此调用方无法把评测指向任何普通业务范围。纯回放端点不接 ``_task_replay``
+    / ``_task_finish``：幂等存储会把首次响应固化，重跑会拿到过期的判分。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    run_id = (payload.run_id or "").strip() or None
+    if run_id is not None and len(run_id) > assistant_evaluation.MAX_ID_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        report = assistant_evaluation.run_evaluation(
+            run_id=run_id, scenario_ids=payload.scenario_ids
+        )
+    except assistant_evaluation.EvaluationScenarioError:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    except assistant_evaluation.EvaluationIsolationError:
+        LOGGER.error("assistant evaluation refused: isolation boundary")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    LOGGER.info(
+        "assistant evaluation replayed (run=%s, scenarios=%s, passed=%s)",
+        report["run_id"],
+        report["scenario_count"],
+        report["run_passed"],
+    )
+    return _json(report, 200)
+
+
+@app.get(ASSISTANT_EVALUATION_PATH + "/scenarios")
+def list_assistant_evaluation_scenarios(request: Request) -> Response:
+    """读取 15 个场景的完整标注；只读，不回放，也不接触任何业务数据。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(
+        {
+            "evaluation_version": assistant_evaluation.EVALUATION_VERSION,
+            "capability": assistant_evaluation.CAPABILITY,
+            "mode": assistant_evaluation.MODE,
+            "scenarios": assistant_evaluation.scenario_catalogue(),
+            "guarantees": assistant_evaluation._guarantees(),
+        },
+        200,
+    )
