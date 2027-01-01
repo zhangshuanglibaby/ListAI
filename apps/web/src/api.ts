@@ -6555,3 +6555,197 @@ export async function cancelBatchItems(params: {
     params.csrfToken,
   )
 }
+
+// --- #40 预览并确认受控重新生成任务 ---------------------------------------
+
+export interface ProposalGuarantees {
+  auto_confirm: boolean
+  auto_enqueue: boolean
+  human_only: boolean
+  proposal_only_tools: boolean
+  propose_never_enqueues: boolean
+  confirm_requires_admin: boolean
+  assistant_may_confirm: boolean
+  assistant_may_change_price: boolean
+  assistant_may_confirm_facts: boolean
+  assistant_may_approve: boolean
+  assistant_may_delete: boolean
+  assistant_may_reset: boolean
+  assistant_may_export: boolean
+  assistant_may_publish: boolean
+  scope_never_expands: boolean
+  reconfirm_creates_second_batch: boolean
+  expired_proposal_requires_repreview: boolean
+  tampered_scope_rejected: boolean
+  result_stays_candidate: boolean
+  progress_reads_real_state: boolean
+  no_external_calls: boolean
+}
+
+export interface ProposalTarget {
+  product_id: string
+  ready: boolean
+  reason: string | null
+  listing_id?: string | null
+  base_version?: number | null
+  input_revision?: number | null
+}
+
+export interface ProposalCostHint {
+  mode: string
+  tool: string
+  product_count: number
+  concurrency_budget: number
+  estimated_units: number
+  external_model_calls: number
+  note: string
+}
+
+export interface ProposalRecord {
+  proposal_id: string
+  scope_id: string
+  tool: string
+  tool_label: string
+  status: string
+  status_label: string
+  question: string
+  product_ids: string[]
+  product_count: number
+  field: string | null
+  field_label: string | null
+  style: string | null
+  style_label: string | null
+  operation: string | null
+  operation_label: string | null
+  concurrency_budget: number
+  mode: string
+  scope_digest: string
+  target_digest: string
+  selection_digest: string | null
+  targets: ProposalTarget[]
+  cost_hint: ProposalCostHint
+  expires_at: string | null
+  expired: boolean
+  confirmed_at: string | null
+  confirm_key: string | null
+  result: Record<string, unknown>
+  enqueued: boolean
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface ProposalCard {
+  card_type: string
+  resource_id: string
+  revision?: number
+  source_tool: string
+  trace_id?: string
+  payload: Record<string, unknown>
+}
+
+export interface ProposalProgressItem {
+  product_id: string
+  listing_id?: string | null
+  candidate_id?: string
+  task_id?: string | null
+  status: string | null
+  status_label?: string | null
+  field?: string | null
+  style?: string | null
+  base_version?: number | null
+  attempt?: number
+  failure_label?: string | null
+  waiting_reason?: string | null
+}
+
+export interface ManualEntry {
+  tool?: string
+  intent: string
+  entry: string
+  label: string
+  reason: string
+}
+
+export interface ProposalState {
+  proposal_version?: string
+  capability?: string
+  mode?: string
+  scope_id?: string
+  proposal?: ProposalRecord
+  card?: ProposalCard
+  guarantees?: ProposalGuarantees
+  progress?: {
+    enqueued: boolean
+    item_count: number
+    items: ProposalProgressItem[]
+    batch?: Record<string, unknown> | null
+    summary?: Record<string, unknown> | null
+  }
+  errors?: Array<Record<string, unknown>>
+  created?: boolean
+  confirmed?: boolean
+  replayed?: boolean
+  enqueued?: boolean
+  writes?: number
+  tasks_created?: number
+  result?: Record<string, unknown>
+  message?: string
+  code?: string
+  manual_entry?: ManualEntry
+  tool?: string
+  permission_verdict?: string
+  repreview_required?: boolean
+}
+
+export async function createAssistantProposal(params: {
+  tool: string
+  toolParams: Record<string, unknown>
+  question?: string | null
+  ttlSeconds?: number | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<ProposalState>> {
+  return reviewWrite<ProposalState>(
+    '/api/v1/assistant/proposals',
+    {
+      tool: params.tool,
+      params: params.toolParams,
+      question: params.question ?? null,
+      ttl_seconds: params.ttlSeconds ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
+
+export async function fetchAssistantProposal(params: {
+  proposalId: string
+  scopeId?: string | null
+}): Promise<ApiResult<ProposalState>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  return getJson<ProposalState>(
+    `/api/v1/assistant/proposals/${encodeURIComponent(params.proposalId)}${query}`,
+  )
+}
+
+export async function confirmAssistantProposal(params: {
+  proposalId: string
+  scopeDigest: string
+  targetDigest: string
+  productIds?: string[] | null
+  concurrencyBudget?: number | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<ProposalState>> {
+  return reviewWrite<ProposalState>(
+    `/api/v1/proposals/${encodeURIComponent(params.proposalId)}/confirm`,
+    {
+      scope_digest: params.scopeDigest,
+      target_digest: params.targetDigest,
+      product_ids: params.productIds ?? null,
+      concurrency_budget: params.concurrencyBudget ?? null,
+      scope_id: params.scopeId ?? null,
+    },
+    params.csrfToken,
+  )
+}
