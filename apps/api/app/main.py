@@ -107,6 +107,15 @@
   文档中的操作指令只按资料保存，不作为证据也不被执行；知识库不推断任何具体商品的实际价格；
   默认回放：未命中返回 REPLAY_MISS 且不编造任何模型回答，本次检索结果仍随响应返回。
 
+任务 24 的按商品隔离批量执行与重试接口（同源 admin 会话；写请求额外校验来源与 CSRF）：
+- POST   /api/v1/batches/plan：提交前展示实际选择集合与摘要（纯读，不冻结幂等响应）；
+- POST   /api/v1/batches：提交批次，范围与展示的摘要必须一致，同一来源复用已有批次；
+- GET    /api/v1/batches 与 GET /api/v1/batches/{batch_id}：按每款当前状态汇总；
+- POST   /api/v1/batches/{batch_id}/dispatch：按并发预算推进排队款；
+- POST   /api/v1/batches/{batch_id}/retry：只重试选中的失败款；
+- POST   /api/v1/batches/{batch_id}/cancel：显式取消选中的未终结款。
+  批次只协调执行顺序：不确认事实、不批准刊登、不导出、不下载；关闭浏览器不取消批次。
+
 其余 /api/v1/* 路径不注册，返回 404。
 """
 
@@ -127,6 +136,7 @@ from . import (
     assistant,
     assets,
     attributes,
+    batch_processing,
     cited_answers,
     claim_review,
     conflict_analysis,
@@ -1272,6 +1282,16 @@ def reset_demo_endpoint(
             return _json(DEMO_HAS_ACTIVE_TASK_ERROR, 409)
     except tasks.TaskStoreError:
         LOGGER.error("reset rejected: task storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    # 演示批次仍在运行时同样拒绝重置：排队、运行与等待人工的单款都不能被清空。
+    # 存储不可用时无法确认是否仍有批次在跑，按拒绝处理（不破坏任何已确认的数据）。
+    try:
+        if batch_processing.has_active_batch(demo.scope_id):
+            LOGGER.warning("reset rejected: demo scope has an active batch")
+            return _json(DEMO_HAS_ACTIVE_TASK_ERROR, 409)
+    except batch_processing.BatchStoreError:
+        LOGGER.error("reset rejected: batch storage unavailable")
         return _json(SERVICE_UNAVAILABLE_ERROR, 503)
 
     try:
@@ -8214,3 +8234,368 @@ def create_cited_answer_endpoint(
         len(body["rejected_citations"]),
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, body)
+
+
+# --- 按商品隔离批量执行与重试（任务 24） -------------------------------
+
+BATCHES_PATH = "/api/v1/batches"
+BATCH_PLAN_PATH = BATCHES_PATH + "/plan"
+BATCH_DETAIL_PATH = BATCHES_PATH + "/{batch_id}"
+BATCH_DISPATCH_PATH = BATCH_DETAIL_PATH + "/dispatch"
+BATCH_RETRY_PATH = BATCH_DETAIL_PATH + "/retry"
+BATCH_CANCEL_PATH = BATCH_DETAIL_PATH + "/cancel"
+
+BATCH_SUBMIT_NAMESPACE = "batch:submit"
+BATCH_DISPATCH_NAMESPACE = "batch:dispatch"
+BATCH_RETRY_NAMESPACE = "batch:retry"
+BATCH_CANCEL_NAMESPACE = "batch:cancel"
+
+
+class BatchPlanRequest(BaseModel):
+    """选择范围：只能显式给出商品标识或一个导入批次；``select_all`` 一律拒绝。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    product_ids: list[str] | None = None
+    import_batch_id: str | None = None
+    select_all: bool = False
+    scope_id: str | None = None
+
+
+class BatchSubmitRequest(BatchPlanRequest):
+    """提交批次：必须带上提交前展示的选择摘要，范围与展示不一致即拒绝。"""
+
+    selection_digest: str
+    concurrency_budget: int | None = None
+
+
+class BatchProductIdsRequest(BaseModel):
+    """按款操作：只作用于请求里显式列出的商品。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    product_ids: list[str]
+    scope_id: str | None = None
+
+
+class BatchScopeRequest(BaseModel):
+    """只带范围的请求体：推进由并发预算决定，不接受逐款指定。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    scope_id: str | None = None
+
+
+def _batch_known_products(scope_id: str, product_ids: list[str]) -> set[str]:
+    """按范围解析实际存在的商品；不在该范围内的一律查不到。"""
+    known: set[str] = set()
+    for product_id in product_ids:
+        record = products.get_product(scope_id, product_id)
+        if record is not None:
+            known.add(product_id)
+    return known
+
+
+def _batch_import_items(scope_id: str, import_batch_id: str) -> list[dict[str, Any]]:
+    """导入批次的明细；已经带任务标识的款在批次内复用原任务。"""
+    return import_confirm.list_batch_items(import_batch_id, scope_id)
+
+
+def _batch_dispatch_item(scope_id: str, item: dict[str, Any]) -> str | None:
+    """为这一款入队一个任务；按（批次、商品、尝试次数）幂等，重放不产生第二个任务。"""
+    record = products.get_product(scope_id, item["product_id"])
+    if record is None:
+        raise tasks.TaskStoreError("product unavailable")
+    namespace = f"batch:item:{item['batch_id']}"
+    key = f"{item['product_id']}:{item['attempt']}"
+    creation = tasks.create_task(
+        scope_id=scope_id,
+        product_id=item["product_id"],
+        operation=tasks.PROFILE_CHECK_OPERATION,
+        input_revision=int(record.revision),
+        idem_namespace=namespace,
+        idem_key=key,
+        fingerprint=_fingerprint(
+            namespace,
+            {
+                "product_id": item["product_id"],
+                "attempt": int(item["attempt"]),
+                "input_revision": int(record.revision),
+            },
+        ),
+        note=f"batch {item['batch_id']}",
+    )
+    body = creation.body if isinstance(creation.body, dict) else {}
+    task_id = body.get("task_id")
+    return str(task_id) if task_id else None
+
+
+@app.post(BATCH_PLAN_PATH)
+def plan_batch_endpoint(payload: BatchPlanRequest, request: Request) -> Response:
+    """提交前展示实际选择集合、摘要与是否复用已有批次。
+
+    纯读端点：不写任何行，也不接幂等存储（同一请求重发必须读到当前状态，而不是
+    首次响应）。跨页勾选不会被扩大 —— 「全部商品」与空选择都直接拒绝。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    scope_value = _task_scope(payload.scope_id)
+    try:
+        outcome = batch_processing.plan_selection(
+            scope_id=scope_value,
+            product_ids=payload.product_ids,
+            import_batch_id=payload.import_batch_id,
+            select_all=bool(payload.select_all),
+            resolve_products=_batch_known_products,
+            resolve_import_items=_batch_import_items,
+        )
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch plan rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except products.ProductStoreError:
+        LOGGER.error("batch plan rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except import_confirm.ConfirmStoreError:
+        LOGGER.error("batch plan rejected: import batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    return _json(outcome.body, outcome.status_code)
+
+
+@app.post(BATCHES_PATH)
+def submit_batch_endpoint(payload: BatchSubmitRequest, request: Request) -> Response:
+    """提交批次：范围与提交前展示的摘要必须一致；同一来源复用已有批次，不重复启动。
+
+    本端点不确认任何事实、不批准刊登、不导出、不下载；它只协调每款的执行顺序。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{BATCH_SUBMIT_NAMESPACE}:{scope_value}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = batch_processing.submit_batch(
+            scope_id=scope_value,
+            selection_digest=payload.selection_digest,
+            submit_key=f"{namespace}:{idem_key}",
+            product_ids=payload.product_ids,
+            import_batch_id=payload.import_batch_id,
+            select_all=bool(payload.select_all),
+            concurrency_budget=(
+                batch_processing.DEFAULT_CONCURRENCY_BUDGET
+                if payload.concurrency_budget is None
+                else payload.concurrency_budget
+            ),
+            resolve_products=_batch_known_products,
+            resolve_import_items=_batch_import_items,
+            dispatch=lambda item: _batch_dispatch_item(scope_value, item),
+        )
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch submit rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except products.ProductStoreError:
+        LOGGER.error("batch submit rejected: product storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except import_confirm.ConfirmStoreError:
+        LOGGER.error("batch submit rejected: import batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code not in (200, 201):
+        return _json(outcome.body, outcome.status_code)
+    LOGGER.info(
+        "batch submitted (scope=%s, created=%s, reused=%s, products=%s)",
+        scope_value,
+        outcome.body.get("created"),
+        outcome.body.get("reused"),
+        (outcome.body.get("summary") or {}).get("total"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, outcome.status_code, outcome.body)
+
+
+@app.get(BATCHES_PATH)
+def list_batches_endpoint(request: Request) -> Response:
+    """列出该范围内的批次及各自的当前汇总；只读。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    limit = request.query_params.get("limit")
+    try:
+        body = batch_processing.list_batches(
+            scope_id=scope_value,
+            limit=int(limit) if limit else batch_processing.DEFAULT_LIST_LIMIT,
+        )
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch list rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+@app.get(BATCH_DETAIL_PATH)
+def read_batch_endpoint(batch_id: str, request: Request) -> Response:
+    """按每款当前状态汇总；只读，不推进任何状态。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    scope_value = _task_scope(request.query_params.get("scope_id"))
+    limit = request.query_params.get("limit")
+    try:
+        body = batch_processing.read_batch(
+            scope_id=scope_value,
+            batch_id=batch_id,
+            limit=int(limit) if limit else batch_processing.DEFAULT_HISTORY_LIMIT,
+        )
+    except batch_processing.BatchNotFoundError:
+        return _json({"code": batch_processing.BATCH_NOT_FOUND_CODE, "message": "指定的批次不存在"}, 404)
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch read rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+    except (TypeError, ValueError):
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+@app.post(BATCH_DISPATCH_PATH)
+def dispatch_batch_endpoint(
+    batch_id: str, payload: BatchScopeRequest, request: Request
+) -> Response:
+    """按并发预算把排队款推进为运行中；等待人工的款已释放执行槽，不阻塞其他款。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{BATCH_DISPATCH_NAMESPACE}:{scope_value}:{batch_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = batch_processing.dispatch_batch(
+            scope_id=scope_value,
+            batch_id=batch_id,
+            dispatch=lambda item: _batch_dispatch_item(scope_value, item),
+        )
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch dispatch rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.post(BATCH_RETRY_PATH)
+def retry_batch_endpoint(
+    batch_id: str, payload: BatchProductIdsRequest, request: Request
+) -> Response:
+    """只重试选中的失败款：其他款的状态、尝试次数与人工结果一律不动。
+
+    证据缺口不是技术失败，不消耗重试预算，也不可经批量重试；任何一款不可重试就
+    整束拒绝，不产生部分写入。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{BATCH_RETRY_NAMESPACE}:{scope_value}:{batch_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = batch_processing.retry_items(
+            scope_id=scope_value,
+            batch_id=batch_id,
+            product_ids=payload.product_ids,
+        )
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch retry rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    LOGGER.info(
+        "batch retry accepted (scope=%s, batch=%s, products=%s)",
+        scope_value,
+        batch_id,
+        outcome.body.get("retried_product_ids"),
+    )
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+@app.post(BATCH_CANCEL_PATH)
+def cancel_batch_endpoint(
+    batch_id: str, payload: BatchProductIdsRequest, request: Request
+) -> Response:
+    """显式取消选中的未终结款；关闭浏览器、断开连接都不会取消批次。
+
+    等待人工的款被取消时，待审证据原样保留；已终结的款不可取消，整束拒绝。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    idem_key = (request.headers.get(IDEMPOTENCY_HEADER_NAME) or "").strip()
+    if not idem_key:
+        return _json(MISSING_IDEMPOTENCY_KEY_ERROR, 400)
+
+    scope_value = _task_scope(payload.scope_id)
+    namespace = f"{BATCH_CANCEL_NAMESPACE}:{scope_value}:{batch_id}"
+    fingerprint = _fingerprint(namespace, payload.model_dump())
+    replay = _task_replay(namespace, idem_key, fingerprint)
+    if replay is not None:
+        return replay
+
+    try:
+        outcome = batch_processing.cancel_items(
+            scope_id=scope_value,
+            batch_id=batch_id,
+            product_ids=payload.product_ids,
+        )
+    except batch_processing.BatchStoreError:
+        LOGGER.error("batch cancel rejected: batch storage unavailable")
+        return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+    if outcome.status_code != 200:
+        return _json(outcome.body, outcome.status_code)
+    return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
