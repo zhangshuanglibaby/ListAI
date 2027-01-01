@@ -6320,3 +6320,238 @@ export async function downloadVerifiedExport(params: {
     }
   }
 }
+
+// --- #24 按商品隔离批量执行与重试 ---------------------------------------
+
+export interface BatchGuarantees {
+  auto_confirm: boolean
+  human_only: boolean
+  machine_may_confirm: boolean
+  may_overwrite_human_results: boolean
+  isolates_each_product: boolean
+  waiting_items_do_not_block_others: boolean
+  waiting_releases_slot: boolean
+  retry_only_touches_targets: boolean
+  evidence_gap_is_not_technical_failure: boolean
+  respects_concurrency_budget: boolean
+  selection_never_expands: boolean
+  reuses_existing_batch: boolean
+  browser_close_cancels_batch: boolean
+  cancels_only_on_explicit_request: boolean
+}
+
+export interface BatchRecord {
+  batch_id: string
+  scope_id: string
+  source: string
+  source_label: string
+  source_key: string
+  import_batch_id: string | null
+  selection_digest: string
+  product_count: number
+  concurrency_budget: number
+  submit_key: string
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface BatchItem {
+  item_id: string
+  batch_id: string
+  scope_id: string
+  product_id: string
+  task_id: string | null
+  status: string
+  status_label: string
+  attempt: number
+  max_attempts: number
+  attempts_remaining: number
+  retry_eligible: boolean
+  retry_ineligible_reason: string | null
+  failure_category: string | null
+  failure_label: string | null
+  waiting_reason: string | null
+  slot_released: boolean
+  cancel_result: string | null
+  cancel_label: string | null
+  reused_task: boolean
+  detail: Record<string, unknown>
+  created_at: string | null
+  updated_at: string | null
+}
+
+export interface BatchSummary {
+  total: number
+  queued: number
+  running: number
+  waiting_human: number
+  succeeded: number
+  failed: number
+  technical_failed: number
+  evidence_blocked: number
+  other_failed: number
+  cancelled: number
+  retry_eligible: number
+  slots_in_use: number
+  slots_available: number
+  active_items: number
+  active: boolean
+  complete: boolean
+}
+
+export interface BatchEvent {
+  event_id: string
+  scope_id: string
+  batch_id: string
+  product_id: string | null
+  item_id: string | null
+  kind: string
+  detail: Record<string, unknown>
+  created_at: string | null
+}
+
+export interface BatchPlan {
+  batch_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  source: string
+  source_label: string
+  source_key: string
+  import_batch_id: string | null
+  product_ids: string[]
+  product_count: number
+  selection_digest: string
+  excluded: Array<{ product_id: string | null; supplier_product_no?: string | null; reason: string }>
+  existing_task_ids: Record<string, string>
+  reused_batch: BatchRecord | null
+  would_reuse: boolean
+  writes: number
+  guarantees: BatchGuarantees
+}
+
+export interface BatchState {
+  batch_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  batch: BatchRecord | null
+  status: string
+  summary: BatchSummary
+  items: BatchItem[]
+  history: BatchEvent[]
+  history_truncated?: boolean
+  guarantees: BatchGuarantees
+  created?: boolean
+  reused?: boolean
+  writes?: number
+  dispatched_product_ids?: string[]
+  dispatch_errors?: Array<{ product_id: string; error: string }>
+  still_queued_product_ids?: string[]
+  budget_reached?: boolean
+  retried_product_ids?: string[]
+  cancelled_product_ids?: string[]
+  message?: string
+}
+
+export interface BatchListEntry {
+  batch: BatchRecord
+  status: string
+  summary: BatchSummary
+}
+
+export interface BatchList {
+  batch_version: string
+  capability: string
+  mode: string
+  scope_id: string
+  batches: BatchListEntry[]
+  guarantees: BatchGuarantees
+}
+
+export async function fetchBatches(params: {
+  scopeId?: string | null
+  limit?: number | null
+}): Promise<ApiResult<BatchList>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null, limit: params.limit ?? null })
+  return getJson<BatchList>(`/api/v1/batches${query}`)
+}
+
+export async function fetchBatch(params: {
+  batchId: string
+  scopeId?: string | null
+  limit?: number | null
+}): Promise<ApiResult<BatchState>> {
+  const query = buildQuery({ scope_id: params.scopeId ?? null, limit: params.limit ?? null })
+  return getJson<BatchState>(`/api/v1/batches/${encodeURIComponent(params.batchId)}${query}`)
+}
+
+export async function planBatch(params: {
+  productIds?: string[] | null
+  importBatchId?: string | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<BatchPlan>> {
+  return reviewWrite<BatchPlan>('/api/v1/batches/plan', {
+    product_ids: params.productIds ?? null,
+    import_batch_id: params.importBatchId ?? null,
+    select_all: false,
+    scope_id: params.scopeId ?? null,
+  }, params.csrfToken)
+}
+
+export async function submitBatch(params: {
+  productIds?: string[] | null
+  importBatchId?: string | null
+  selectionDigest: string
+  concurrencyBudget?: number | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<BatchState>> {
+  return reviewWrite<BatchState>('/api/v1/batches', {
+    product_ids: params.productIds ?? null,
+    import_batch_id: params.importBatchId ?? null,
+    select_all: false,
+    selection_digest: params.selectionDigest,
+    concurrency_budget: params.concurrencyBudget ?? null,
+    scope_id: params.scopeId ?? null,
+  }, params.csrfToken)
+}
+
+export async function dispatchBatch(params: {
+  batchId: string
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<BatchState>> {
+  return reviewWrite<BatchState>(
+    `/api/v1/batches/${encodeURIComponent(params.batchId)}/dispatch`,
+    { scope_id: params.scopeId ?? null },
+    params.csrfToken,
+  )
+}
+
+export async function retryBatchItems(params: {
+  batchId: string
+  productIds: string[]
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<BatchState>> {
+  return reviewWrite<BatchState>(
+    `/api/v1/batches/${encodeURIComponent(params.batchId)}/retry`,
+    { product_ids: params.productIds, scope_id: params.scopeId ?? null },
+    params.csrfToken,
+  )
+}
+
+export async function cancelBatchItems(params: {
+  batchId: string
+  productIds: string[]
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<EvidenceReviewOutcome<BatchState>> {
+  return reviewWrite<BatchState>(
+    `/api/v1/batches/${encodeURIComponent(params.batchId)}/cancel`,
+    { product_ids: params.productIds, scope_id: params.scopeId ?? null },
+    params.csrfToken,
+  )
+}

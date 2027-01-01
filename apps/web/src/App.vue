@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref } from 'vue'
 import TaskPanel from './TaskPanel.vue'
+import BatchProcessingPanel from './BatchProcessingPanel.vue'
 import AssistantPanel from './AssistantPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
@@ -2064,6 +2065,12 @@ onMounted(() => {
               :products="productItems"
               :failed-count="workbench?.tasks?.failed ?? 0"
               @tasks-changed="refreshTaskSummary"
+            />
+
+            <BatchProcessingPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :products="productItems"
             />
 
             <ImportMappingPanel

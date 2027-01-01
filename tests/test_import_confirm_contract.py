@@ -815,6 +815,22 @@ class Admin:
         }
 
 
+@pytest.fixture(autouse=True)
+def batch_store_double() -> Iterator[None]:
+    """#24 在演示重置端点上多了一道批次闸门，存储不可用时按拒绝处理。
+
+    本文件的替身环境没有批次表：注入内存替身，让这道闸门与生产一致（存储可用时
+    才判定「是否仍有批次在跑」），不改变任何既有断言。
+    """
+    import app.batch_processing as batch_processing
+
+    batch_processing.bind_store(batch_processing.InMemoryBatchStore())
+    try:
+        yield
+    finally:
+        batch_processing.bind_store(None)
+
+
 @pytest.fixture()
 def admin(monkeypatch: pytest.MonkeyPatch) -> Iterator[Admin]:
     sessions = FakeSessionStore()
