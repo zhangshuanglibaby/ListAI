@@ -8078,3 +8078,366 @@ export async function fetchLocalTraceHealth(): Promise<{
   }
   return { ok: response.ok, status: response.status, data: payload }
 }
+
+// --- 实验报告与业务验收结果（#45，只读汇总） ---------------------------
+
+export interface ExperimentReportRatio {
+  numerator: number | null
+  denominator: number | null
+  rate: number | null
+  applicable?: boolean
+}
+
+export interface ExperimentReportCheckItem {
+  check_id: string
+  kind: string
+  kind_label: string
+  title: string
+  must_observe: string
+  executed: boolean
+  passed: boolean | null
+  status: string
+  status_label: string
+  observed: string | null
+  violations: string[]
+  unknown_violation_codes: string[]
+  evidence_refs: string[]
+  note: string | null
+}
+
+export interface ExperimentReportFact {
+  fact_id: string
+  product_id: string | null
+  attribute: string | null
+  value: string | null
+  unit: string | null
+  scope: string
+  sku_ids: string[]
+  confirmed: boolean
+  evidence_ids: string[]
+}
+
+export interface ExperimentReportClaim {
+  claim_id: string
+  product_id: string | null
+  statement: string | null
+  objective: boolean
+  risk: string
+  declared_value: string | null
+  declared_scope: string
+  sku_ids: string[]
+  fact_ids: string[]
+  missing_fact_ids: string[]
+  facts: ExperimentReportFact[]
+  classification: string
+  classification_label: string
+  reasons: string[]
+  hard_violation: string | null
+  auxiliary_score: number | null
+  auxiliary_score_status: string
+}
+
+export interface ExperimentReportViolation {
+  code: string
+  label: string
+  rule: string
+  source: string
+  check_id: string | null
+  claim_id: string | null
+  product_id: string | null
+  detail: string | null
+}
+
+export interface ExperimentReportTarget {
+  metric: string
+  label: string
+  target_value: number
+  target_is_measured: boolean
+  target_source: string
+  measured: Array<{
+    source: string
+    variant_id?: string
+    split?: string
+    strategy_id?: string
+    status: string
+    value: number | null
+    numerator: number | null
+    denominator: number | null
+  }>
+  measured_status: string
+  measured_reason: string | null
+}
+
+export interface ExperimentReportCostGroup {
+  kind: string
+  kind_label: string
+  currency: string | null
+  price_date: string | null
+  amount: string | null
+  attempt_count: number
+  average_per_succeeded_product?: string | null
+}
+
+export interface ExperimentReportDelivery {
+  mode: string
+  succeeded_products: number
+  failed_products: number
+  unknown_attempt_count: number
+  replay_attempt_count: number
+  groups: ExperimentReportCostGroup[]
+  average_computed: boolean
+  average_not_computed_reason: string | null
+  note: string
+}
+
+export interface ExperimentReportSourcePointer {
+  name: string
+  available: boolean
+  reason: string | null
+  product_id?: string
+  span_count?: number
+  trace_ids?: string[]
+  record_count?: number
+  readback_count?: number
+  path?: string
+}
+
+export interface ExperimentReportLocatorEntry {
+  claim_id: string
+  product_id: string | null
+  classification: string
+  classification_label: string
+  reasons: string[]
+  facts: ExperimentReportFact[]
+  missing_fact_ids: string[]
+  trace: ExperimentReportSourcePointer
+  downloads: ExperimentReportSourcePointer
+  readbacks: ExperimentReportSourcePointer[]
+}
+
+export interface ExperimentReport {
+  report_version?: string
+  capability?: string
+  mode?: string
+  run_id?: string
+  generated_at?: string
+  scope_id?: string | null
+  product_id?: string | null
+  acceptance?: {
+    catalogue_size: number
+    supplied_record_count: number
+    items: ExperimentReportCheckItem[]
+    counts: { untested: number; passed: number; failed: number }
+    untested_check_ids: string[]
+    passed_check_ids: string[]
+    failed_check_ids: string[]
+    missing_check_ids: string[]
+    duplicated_check_ids: string[]
+    unknown_check_ids: string[]
+    all_executed: boolean
+    all_passed: boolean
+    note: string
+  }
+  violations?: {
+    catalogue: Array<{ code: string; label: string; rule: string; summary: string }>
+    found: ExperimentReportViolation[]
+    counts: Record<string, number>
+    total: number
+    any_hard_violation: boolean
+    unknown_violation_codes: string[]
+    note: string
+  }
+  claims?: {
+    items: ExperimentReportClaim[]
+    counts: Record<string, number>
+    denominators: Record<string, number>
+    high_risk_failure_claim_ids: string[]
+    fabricated_skus: Array<{
+      code: string
+      source_kind: string
+      source_id: string
+      product_id: string
+      sku_id: string
+    }>
+    sku_registry_checked: boolean
+    auxiliary_scoring: Record<string, unknown>
+    note: string
+  }
+  auxiliary_scoring?: Record<string, unknown>
+  provenance?: Record<string, unknown>
+  denominators?: Record<string, unknown>
+  evaluation_failures?: Record<string, unknown>
+  execution?: Record<string, unknown>
+  targets?: ExperimentReportTarget[]
+  untested?: Array<{ item: string; reason: string }>
+  verdict?: {
+    status: string
+    status_label: string
+    passed: boolean
+    hard_violation_count: number
+    reasons: string[]
+    note: string
+  }
+  cost?: {
+    attempt_count: number
+    known_attempt_count: number
+    unknown_attempt_count: number
+    replay_attempt_count: number
+    estimated_attempt_count: number
+    actual_attempt_count: number
+    groups: ExperimentReportCostGroup[]
+    unknown_reasons: string[]
+    may_have_been_billed_count: number
+    delivery: ExperimentReportDelivery
+    note: string
+  }
+  latency?: {
+    sample_count: number
+    status: string
+    p50_ms: number | null
+    p95_ms: number | null
+    min_ms: number | null
+    max_ms: number | null
+    method: string
+    reason: string | null
+  }
+  human_revisions?: {
+    available: boolean
+    reason: string | null
+    decision_count: number
+    decisions: Array<Record<string, unknown>>
+    note?: string
+  }
+  sources?: {
+    trace: ExperimentReportSourcePointer
+    downloads: ExperimentReportSourcePointer
+    readbacks: ExperimentReportSourcePointer[]
+  }
+  locator?: {
+    entries: ExperimentReportLocatorEntry[]
+    entry_count: number
+    note: string
+  }
+  guarantees?: Record<string, unknown>
+  independent_digest?: string
+  digest?: string
+}
+
+export interface ExperimentReportEnvelope {
+  ok: boolean
+  status: number
+  data: ExperimentReport
+}
+
+export interface ExperimentReportCatalogue {
+  ok: boolean
+  status: number
+  data: {
+    report_version?: string
+    capability?: string
+    mode?: string
+    acceptance?: Array<{
+      check_id: string
+      kind: string
+      kind_label: string
+      title: string
+      must_observe: string
+    }>
+    hard_violations?: Array<{ code: string; label: string; rule: string; summary: string }>
+    targets?: Array<{
+      metric: string
+      label: string
+      target_value: number
+      target_is_measured: boolean
+    }>
+    auxiliary_scoring?: Record<string, unknown>
+    untested?: Array<{ item: string; reason: string }>
+    guarantees?: Record<string, unknown>
+  }
+}
+
+// 纯汇总端点：不带 Idempotency-Key，也不冻结首次响应；每次重跑都重新核对。
+export async function buildExperimentReport(params: {
+  csrfToken: string
+  checks?: Array<Record<string, unknown>> | null
+  claims?: Array<Record<string, unknown>> | null
+  facts?: Array<Record<string, unknown>> | null
+  skuRegistry?: Record<string, string[]> | null
+  attempts?: Array<Record<string, unknown>> | null
+  delivery?: Record<string, unknown> | null
+  latencySamples?: number[] | null
+  exportIds?: string[] | null
+  scopeId?: string | null
+  productId?: string | null
+  runId?: string | null
+}): Promise<ExperimentReportEnvelope> {
+  const response = await fetch('/api/v1/experiment-reports', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      checks: params.checks ?? null,
+      claims: params.claims ?? null,
+      facts: params.facts ?? null,
+      sku_registry: params.skuRegistry ?? null,
+      attempts: params.attempts ?? null,
+      delivery: params.delivery ?? null,
+      latency_samples: params.latencySamples ?? null,
+      export_ids: params.exportIds ?? null,
+      scope_id: params.scopeId ?? null,
+      product_id: params.productId ?? null,
+      run_id: params.runId ?? null,
+    }),
+  })
+  let payload = {} as ExperimentReport
+  try {
+    payload = (await response.json()) as ExperimentReport
+  } catch {
+    payload = {} as ExperimentReport
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchExperimentReport(params: {
+  scopeId?: string | null
+  productId?: string | null
+}): Promise<ExperimentReportEnvelope> {
+  const query = new URLSearchParams()
+  if (params.scopeId) query.set('scope_id', params.scopeId)
+  if (params.productId) query.set('product_id', params.productId)
+  const suffix = query.toString() ? `?${query.toString()}` : ''
+  const response = await fetch(`/api/v1/experiment-reports${suffix}`, {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload = {} as ExperimentReport
+  try {
+    payload = (await response.json()) as ExperimentReport
+  } catch {
+    payload = {} as ExperimentReport
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
+
+export async function fetchExperimentReportCatalogue(): Promise<ExperimentReportCatalogue> {
+  const response = await fetch('/api/v1/experiment-reports/catalogue', {
+    method: 'GET',
+    headers: { accept: 'application/json' },
+    credentials: 'same-origin',
+    cache: 'no-store',
+  })
+  let payload: ExperimentReportCatalogue['data'] = {}
+  try {
+    payload = (await response.json()) as ExperimentReportCatalogue['data']
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}

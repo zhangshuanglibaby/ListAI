@@ -9,6 +9,7 @@ import AssistantEvaluationPanel from './AssistantEvaluationPanel.vue'
 import ProductEvaluationPanel from './ProductEvaluationPanel.vue'
 import RetrievalEvaluationPanel from './RetrievalEvaluationPanel.vue'
 import LocalTracingPanel from './LocalTracingPanel.vue'
+import ExperimentReportPanel from './ExperimentReportPanel.vue'
 import ImportMappingPanel from './ImportMappingPanel.vue'
 import ImportConfirmPanel from './ImportConfirmPanel.vue'
 import ReimportDiffPanel from './ReimportDiffPanel.vue'
@@ -2107,6 +2108,12 @@ onMounted(() => {
             />
 
             <LocalTracingPanel
+              :scope-id="currentScopeId"
+              :csrf-token="session?.csrf_token ?? ''"
+              :products="productItems"
+            />
+
+            <ExperimentReportPanel
               :scope-id="currentScopeId"
               :csrf-token="session?.csrf_token ?? ''"
               :products="productItems"

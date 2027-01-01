@@ -154,6 +154,7 @@ from . import (
     demo_samples,
     draft_csv,
     evidence_review,
+    experiment_report,
     extractions,
     human_resume,
     image_quality,
@@ -9324,6 +9325,118 @@ def read_local_trace_health_endpoint(request: Request) -> Response:
             "retry_scope_note": local_tracing.RETRY_SCOPE_NOTE,
             "untested": [dict(item) for item in local_tracing.UNTESTED_ITEMS],
             "guarantees": local_tracing._guarantees(),
+        },
+        200,
+    )
+
+
+# --- 实验报告与业务验收结果（任务 45，只读汇总） ------------------------
+
+EXPERIMENT_REPORT_PATH = "/api/v1/experiment-reports"
+
+
+class ExperimentReportRequest(BaseModel):
+    """报告入口：只接受运行记录与只读定位参数，不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    checks: list[dict] | None = None
+    claims: list[dict] | None = None
+    facts: list[dict] | None = None
+    sku_registry: dict[str, list[str]] | None = None
+    attempts: list[dict] | None = None
+    delivery: dict | None = None
+    latency_samples: list[int] | None = None
+    export_ids: list[str] | None = None
+    scope_id: str | None = None
+    product_id: str | None = None
+    run_id: str | None = None
+
+
+def _experiment_report_body(payload: ExperimentReportRequest) -> dict[str, Any]:
+    return experiment_report.build_report(
+        checks=payload.checks,
+        claims=payload.claims,
+        facts=payload.facts,
+        sku_registry=payload.sku_registry,
+        attempts=payload.attempts,
+        delivery=payload.delivery,
+        latency_samples=payload.latency_samples,
+        export_ids=payload.export_ids,
+        scope_id=payload.scope_id,
+        product_id=payload.product_id,
+        run_id=payload.run_id,
+    )
+
+
+@app.post(EXPERIMENT_REPORT_PATH)
+def create_experiment_report_endpoint(
+    payload: ExperimentReportRequest, request: Request
+) -> Response:
+    """导入运行记录并即时汇总一份只读实验报告。
+
+    本端点**不接幂等存储**：报告是即时汇总，幂等会把首次响应固化，重跑会拿到过期的
+    结论。范围标识只用于只读定位（Trace 与导出记录）；省略时对应章节显示未测，
+    不会隐式读取任何范围。报告不落库，也不写任何业务记录。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    run_id = (payload.run_id or "").strip() or None
+    if run_id is not None and len(run_id) > experiment_report.MAX_ID_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    try:
+        body = _experiment_report_body(payload)
+    except experiment_report.ExperimentReportError:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    LOGGER.info(
+        "experiment report summarized (run=%s, verdict=%s, violations=%s)",
+        body["run_id"],
+        body["verdict"]["status"],
+        body["verdict"]["hard_violation_count"],
+    )
+    return _json(body, 200)
+
+
+@app.get(EXPERIMENT_REPORT_PATH)
+def read_experiment_report_endpoint(request: Request) -> Response:
+    """不带导入记录的默认报告：验收用例与故障演练一律显示未跑；只读。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+
+    try:
+        body = experiment_report.build_report(
+            scope_id=request.query_params.get("scope_id"),
+            product_id=request.query_params.get("product_id"),
+        )
+    except experiment_report.ExperimentReportError:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+    return _json(body, 200)
+
+
+@app.get(EXPERIMENT_REPORT_PATH + "/catalogue")
+def read_experiment_report_catalogue(request: Request) -> Response:
+    """验收用例、故障演练、硬性违规与优化目标目录；只读，不回放。"""
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    return _json(
+        {
+            "report_version": experiment_report.REPORT_VERSION,
+            "capability": experiment_report.CAPABILITY,
+            "mode": experiment_report.MODE,
+            "acceptance": experiment_report.acceptance_catalogue(),
+            "hard_violations": experiment_report.hard_violation_catalogue(),
+            "targets": experiment_report.target_catalogue(),
+            "auxiliary_scoring": experiment_report.auxiliary_scoring_status(),
+            "untested": [dict(item) for item in experiment_report.UNTESTED_ITEMS],
+            "guarantees": experiment_report._guarantees(),
         },
         200,
     )
