@@ -142,6 +142,7 @@ from pydantic import BaseModel, ConfigDict
 
 from . import (
     assistant,
+    assistant_diagnosis,
     assistant_proposals,
     assets,
     attributes,
@@ -8812,3 +8813,84 @@ def confirm_proposal_endpoint(
         outcome.body.get("tasks_created"),
     )
     return _task_finish(namespace, idem_key, fingerprint, 200, outcome.body)
+
+
+# --- 阻断原因解释（任务 39，纯只读） ------------------------------------
+
+ASSISTANT_DIAGNOSIS_PATH = "/api/v1/assistant/diagnoses"
+
+
+class AssistantDiagnosisRequest(BaseModel):
+    """助手解释入口：只读，参数原样交给后端复查；不接受任何写意图。"""
+
+    model_config = ConfigDict(extra="ignore")
+
+    question: str | None = None
+    product_id: str | None = None
+    supplier_product_no: str | None = None
+    task_id: str | None = None
+    revision_version: int | None = None
+    plan: list[dict] | None = None
+    scope_id: str | None = None
+
+
+def _diagnosis_unavailable() -> Response:
+    LOGGER.error("assistant diagnosis rejected: storage unavailable")
+    return _json(SERVICE_UNAVAILABLE_ERROR, 503)
+
+
+@app.post(ASSISTANT_DIAGNOSIS_PATH)
+def create_assistant_diagnosis_endpoint(
+    payload: AssistantDiagnosisRequest, request: Request
+) -> Response:
+    """解释某款商品为什么被阻断；纯只读，不写任何行，也不接幂等存储。
+
+    纯读端点不接 ``_task_replay`` / ``_task_finish``：幂等存储会把首次响应固化，
+    补价后用同一条件重问会拿到过期结论。工具白名单只有五类只读查询，写意图一律
+    拒绝并只回指人工操作入口。
+    """
+    token_digest, error = _authenticate(request)
+    if error is not None:
+        return error
+    write_error = _authorize_write(request, token_digest)
+    if write_error is not None:
+        return write_error
+
+    question = (payload.question or "").strip()
+    if not question or len(question) > assistant_diagnosis.MAX_QUESTION_LENGTH:
+        return _json(UNPROCESSABLE_ENTITY_ERROR, 422)
+
+    scope_value = _assistant_scope(payload.scope_id)
+    fingerprint = _fingerprint("assistant-diagnoses", payload.model_dump())
+    try:
+        outcome = assistant_diagnosis.explain_blocking(
+            scope_id=scope_value,
+            question=question,
+            product_id=payload.product_id,
+            supplier_product_no=payload.supplier_product_no,
+            task_id=payload.task_id,
+            revision_version=payload.revision_version,
+            plan=payload.plan,
+            trace_id=f"trc-{fingerprint[:16]}",
+        )
+    except (
+        ImportError,
+        products.ProductStoreError,
+        skus.SkuStoreError,
+        supplier_links.SupplierLinksStoreError,
+        tasks.TaskStoreError,
+        listings.ListingStoreError,
+        claim_review.ClaimReviewStoreError,
+        listing_revisions.RevisionStoreError,
+        evidence_review.ReviewStoreError,
+        understanding_workflow.WorkflowStoreError,
+        knowledge.KnowledgeStoreError,
+    ):
+        return _diagnosis_unavailable()
+
+    LOGGER.info(
+        "assistant diagnosis answered (scope=%s, status=%s, writes=0)",
+        scope_value,
+        outcome.body.get("status"),
+    )
+    return _json(outcome.body, outcome.status_code)

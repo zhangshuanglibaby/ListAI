@@ -6749,3 +6749,165 @@ export async function confirmAssistantProposal(params: {
     params.csrfToken,
   )
 }
+
+// --- #39 用业务证据解释商品阻断原因（纯只读，不带幂等键） -----------------
+
+export interface DiagnosisCitation {
+  claim_id?: string
+  chunk_id?: string
+  document_id?: string
+  document_title?: string
+  version_id?: string
+  version_label?: string
+  chunk_index?: number
+  parent_section?: string
+  rule_number?: string | null
+  term?: string | null
+  source_type?: string
+  source_label?: string
+  source_url?: string | null
+  language?: string
+  quote?: string
+  content?: string
+}
+
+export interface DiagnosisStatement {
+  statement_id: string
+  kind: string
+  kind_label?: string
+  source_type: string
+  source_label?: string
+  text: string
+  blocking: boolean
+  supported: boolean
+  basis?: Record<string, unknown>
+}
+
+export interface DiagnosisBlockingItem {
+  rule: string
+  rule_source?: string
+  rule_source_kind?: string
+  rule_version?: string
+  declared_level?: string
+  declared_level_label?: string
+  summary?: string
+  remedy?: string
+  affected_sku_ids: string[]
+  affected_labels: string[]
+  reason?: string
+  origin?: string
+  manual_entry?: ManualEntry
+}
+
+export interface DiagnosisGap {
+  code: string
+  missing: string
+  message: string
+  statement_id?: string
+}
+
+export interface DiagnosisEvidenceEntry {
+  evidence_id?: string
+  candidate_id?: string
+  role?: string
+  source_kind?: string
+  asset_id?: string | null
+  image_id?: string | null
+  locator?: Record<string, unknown> | null
+  region?: Record<string, unknown> | null
+  region_available?: boolean
+  quote?: string
+  verified?: boolean
+}
+
+export interface DiagnosisGuarantees {
+  read_only: boolean
+  writes: number
+  human_only: boolean
+  knowledge_never_substitutes_product_fact: boolean
+  internal_requirement_never_presented_as_platform_rule: boolean
+  platform_default_is_not_internal_requirement: boolean
+  missing_basis_is_named: boolean
+  evidence_never_leaves_scope: boolean
+  no_disk_paths_in_evidence: boolean
+  tool_order_does_not_change_conclusion: boolean
+  answer_reads_live_state: boolean
+  no_external_calls: boolean
+  [key: string]: unknown
+}
+
+export interface DiagnosisState {
+  diagnosis_version?: string
+  capability?: string
+  mode?: string
+  role?: string
+  scope_id?: string
+  question?: string
+  status?: string
+  code?: string
+  message?: string
+  answer_text?: string
+  identity?: Record<string, unknown>
+  statements?: DiagnosisStatement[]
+  blocking?: DiagnosisBlockingItem[]
+  blocking_count?: number
+  affected_sku_ids?: string[]
+  evidence?: DiagnosisEvidenceEntry[]
+  evidence_count?: number
+  rule_snippets?: DiagnosisCitation[]
+  rejected_citations?: unknown[]
+  ignored_document_instructions?: unknown[]
+  cards?: Array<Record<string, unknown>>
+  tool_calls?: Array<Record<string, unknown>>
+  gaps?: DiagnosisGap[]
+  manual_entries?: ManualEntry[]
+  price_policy?: string
+  scope_notice?: string
+  writes?: number
+  guarantees?: DiagnosisGuarantees
+}
+
+export interface DiagnosisResult {
+  ok: boolean
+  status: number
+  data: DiagnosisState
+}
+
+// 纯读端点：不带 Idempotency-Key，也不冻结首次响应；补价后重问会拿到新结论。
+export async function explainBlocking(params: {
+  question: string
+  productId?: string | null
+  supplierProductNo?: string | null
+  taskId?: string | null
+  revisionVersion?: number | null
+  plan?: Array<Record<string, unknown>> | null
+  scopeId?: string | null
+  csrfToken: string
+}): Promise<DiagnosisResult> {
+  const response = await fetch('/api/v1/assistant/diagnoses', {
+    method: 'POST',
+    headers: {
+      'content-type': 'application/json',
+      accept: 'application/json',
+      'X-CSRF-Token': params.csrfToken,
+    },
+    credentials: 'same-origin',
+    cache: 'no-store',
+    body: JSON.stringify({
+      question: params.question,
+      product_id: params.productId ?? null,
+      supplier_product_no: params.supplierProductNo ?? null,
+      task_id: params.taskId ?? null,
+      revision_version: params.revisionVersion ?? null,
+      plan: params.plan ?? null,
+      scope_id: params.scopeId ?? null,
+    }),
+  })
+  let payload: DiagnosisState = {}
+  try {
+    payload = (await response.json()) as DiagnosisState
+  } catch {
+    payload = {}
+  }
+  return { ok: response.ok, status: response.status, data: payload }
+}
