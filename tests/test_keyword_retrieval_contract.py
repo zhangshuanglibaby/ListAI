@@ -790,11 +790,15 @@ def create_document(
     text: str,
     *,
     idem_key: str,
-    scope_id: str = NORMAL_SCOPE,
+    scope_id: str | None = None,
     **kwargs: Any,
 ):
-    asset_id = fake_assets.add(scope_id, text.encode("utf-8"))
-    return admin.post(DOCUMENTS_PATH, document_body(asset_id, **kwargs), idem_key)
+    # 范围必须同时出现在「资料登记」与「请求体」里：端点按 payload.scope_id 限定范围，
+    # 只登记不传会让端点回落到普通范围并把资料判成不存在。
+    asset_id = fake_assets.add(scope_id or NORMAL_SCOPE, text.encode("utf-8"))
+    return admin.post(
+        DOCUMENTS_PATH, document_body(asset_id, scope_id=scope_id, **kwargs), idem_key
+    )
 
 
 def activate(

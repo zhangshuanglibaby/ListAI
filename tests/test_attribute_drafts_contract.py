@@ -118,6 +118,8 @@ class FakeProducts:
     ProductStoreError = products_module.ProductStoreError
     DRAFT_STATUS = products_module.DRAFT_STATUS
     ARCHIVED_STATUS = products_module.ARCHIVED_STATUS
+    MAX_NAME_LENGTH = products_module.MAX_NAME_LENGTH
+    MAX_INTERNAL_CODE_LENGTH = products_module.MAX_INTERNAL_CODE_LENGTH
 
     def __init__(self) -> None:
         self.rows: dict[str, products_module.ProductRecord] = {}

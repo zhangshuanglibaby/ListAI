@@ -115,6 +115,8 @@ class FakeWorkspace:
 
 class FakeSuppliers:
     SupplierStoreError = suppliers_module.SupplierStoreError
+    MAX_NAME_LENGTH = suppliers_module.MAX_NAME_LENGTH
+    MAX_DESCRIPTION_LENGTH = suppliers_module.MAX_DESCRIPTION_LENGTH
 
     def __init__(self) -> None:
         self.rows: dict[str, suppliers_module.SupplierRecord] = {}
@@ -150,6 +152,10 @@ class FakeSuppliers:
 
 class FakeProducts:
     ProductStoreError = products_module.ProductStoreError
+    MAX_NAME_LENGTH = products_module.MAX_NAME_LENGTH
+    MAX_INTERNAL_CODE_LENGTH = products_module.MAX_INTERNAL_CODE_LENGTH
+    DEFAULT_LIMIT = products_module.DEFAULT_LIMIT
+    MAX_LIMIT = products_module.MAX_LIMIT
 
     def __init__(self) -> None:
         self.rows: dict[str, products_module.ProductRecord] = {}
