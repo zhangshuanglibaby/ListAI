@@ -53,6 +53,13 @@ DRIVER_DIR = SCRIPTS_DIR / "browser_regression"
 DRIVER = DRIVER_DIR / "driver.mjs"
 OVERRIDE = DRIVER_DIR / "compose.browser.yaml"
 
+# 复用 #54 的网络守卫（不另写一套）：装上之后，本编排进程自身的任何非回环连接
+# 与域名解析都会在系统调用之前被拒绝，并逐条计数；结束时断言计数为 0。
+# 浏览器进程与容器不在本进程内，由驱动侧的路由拦截与 internal 网络各自覆盖。
+if str(SCRIPTS_DIR) not in sys.path:
+    sys.path.insert(0, str(SCRIPTS_DIR))
+import offline_ci_netguard  # noqa: E402 - 需要先把 scripts/ 放进 sys.path
+
 EXIT_OK = 0
 EXIT_FAILED = 1
 EXIT_NOT_RUN = 2
@@ -178,39 +185,10 @@ def _diagnose(project: str, env: dict[str, str]) -> str:
     return redact("\n".join(parts))
 
 
-FIXTURE_PROBE = """python - <<'PY'
-import base64
-import json
-import sys
-
-import app.conflict_analysis as ca
-import app.demo_samples as ds
-
-payload = {"samples": {}, "demo": {}}
-for sample_id in ca.FIXTURE_SAMPLE_IDS:
-    payload["samples"][sample_id] = [
-        {
-            "name": item.title,
-            "mime": item.mime_type,
-            "b64": base64.b64encode(item.data).decode("ascii"),
-        }
-        for item in ca.fixture_materials(sample_id)
-    ]
-for scenario in ds.VALID_SCENARIOS:
-    payload["demo"][scenario] = [
-        {
-            "name": item.file_name,
-            "mime": item.mime_type,
-            "b64": base64.b64encode(item.data).decode("ascii"),
-        }
-        for item in ds.scenario_files(scenario)
-    ]
-sys.stdout.write("LISTAI_BROWSER_FIXTURES:" + json.dumps(payload) + "\\n")
-PY
-"""
-
-
 CONTENT_TYPES_PART = "[Content_Types].xml"
+
+#: API 进程自己在启动时把内置夹具字节写到这个容器内路径（见 compose.browser.yaml）。
+FIXTURE_DUMP_PATH = "/tmp/listai-browser-fixtures/fixtures.json"
 
 
 def ensure_xlsx_content_types(data: bytes) -> bytes:
@@ -260,20 +238,24 @@ def ensure_xlsx_content_types(data: bytes) -> bytes:
 
 
 def extract_fixtures(project: str, env: dict[str, str], target: Path) -> tuple[bool, str]:
-    """从 api 容器里取回内置回放夹具与演示样例字节，写到宿主机一次性目录。
+    """把 API 进程自己导出的内置回放夹具与演示样例字节复制到宿主机一次性目录。
 
-    夹具字节必须与回放夹具逐字一致（含原始文件名），否则回放未命中。
+    字节**必须**由 API 进程自己导出：内置夹具的 XLSX 由 ``zipfile.ZipFile.writestr``
+    生成，字符串条目名会把当前时间写进 ``ZipInfo.date_time``，因此**不可跨进程复现**。
+    若改用 ``docker compose exec`` 起新进程重建，上传的报价表摘要就会与回放证据的
+    ``source_digest`` 不同，表格来源的候选会被整组判成 EVIDENCE_NOT_IN_SCOPE。
     """
+    dump = target / "fixtures.json"
     code, output = _compose(
-        project, env, "exec", "-T", "api", "sh", "-lc", FIXTURE_PROBE, timeout=300
+        project, env, "cp", f"api:{FIXTURE_DUMP_PATH}", str(dump), timeout=300
     )
-    if code != 0:
-        return False, redact(output[-800:])
-    marker = "LISTAI_BROWSER_FIXTURES:"
-    payload: dict = {}
-    for line in output.splitlines():
-        if line.startswith(marker):
-            payload = json.loads(line[len(marker) :])
+    if code != 0 or not dump.exists():
+        return False, redact(output[-800:]) or "容器里没有夹具导出文件"
+    try:
+        payload = json.loads(dump.read_text("utf-8"))
+    except (OSError, ValueError) as exc:
+        return False, f"夹具导出文件不可读：{type(exc).__name__}"
+    dump.unlink(missing_ok=True)
     if not payload:
         return False, "容器没有返回夹具字节"
     import base64
@@ -455,12 +437,20 @@ def run_once(index: int, *, recon: bool, keep_stack: bool, verbose: bool) -> dic
 
         step("零外部请求（浏览器侧计数为 0）", report.get("external_requests") == 0)
         step("零被拦外部请求（没有任何越界尝试）", report.get("external_blocked") == 0)
+        blocked = offline_ci_netguard.blocked_attempts()
+        result["netguard_blocked"] = len(blocked)
+        step(
+            "零外部请求（编排进程复用 #54 网络守卫，拦截计数为 0）",
+            not blocked,
+            "；".join(f"{item['kind']}→{item['target']}" for item in blocked)[:300],
+        )
         failed = [item for item in report.get("assertions", []) if not item.get("ok")]
         step("全部业务断言成立", not failed, "；".join(item.get("name", "?") for item in failed)[:400])
         result["ok"] = (
             code == 0
             and report.get("external_requests") == 0
             and report.get("external_blocked") == 0
+            and not blocked
             and not failed
         )
         return result
@@ -486,6 +476,8 @@ def main(argv: list[str] | None = None) -> int:
             print(f"[未跑] {item}")
         return EXIT_NOT_RUN
 
+    offline_ci_netguard.install()
+
     results: list[dict] = []
     for index in range(1, args.runs + 1):
         print(f"== 第 {index} 轮（全新隔离库 / 全新私有卷 / 全新会话）==", flush=True)
@@ -500,6 +492,7 @@ def main(argv: list[str] | None = None) -> int:
                 "ok": item["ok"],
                 "external_requests": item.get("external_requests"),
                 "external_blocked": item.get("external_blocked"),
+                "netguard_blocked": item.get("netguard_blocked"),
                 "digest": item.get("digest", ""),
                 "assertions": item.get("assertions", []),
                 "failed_steps": item.get("failed_steps", []),

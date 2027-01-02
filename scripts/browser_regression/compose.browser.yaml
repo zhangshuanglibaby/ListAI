@@ -5,11 +5,59 @@
 # - web 额外接入一个普通桥接网络 `edge`，只用来把页面发布到 127.0.0.1 的
 #   一次性端口，供本机 Playwright 驱动真实页面。
 # - 不使用特权模式、宿主网络、宿主 IPC/PID、额外能力、设备映射或项目外挂载。
+#
+# ⚠ api 的启动命令被换成「先导出内置夹具字节、再在同一进程里启动 app.serve」。
+# 原因（缺陷 1b 的根因）：内置回放夹具的 XLSX 由 `zipfile.ZipFile.writestr` 生成，
+# 字符串条目名会把**当前时间**写进 ZipInfo.date_time，所以夹具字节**不可跨进程复现**。
+# 上一轮用 `docker compose exec` 起一个新进程去取夹具字节，上传的报价表摘要与
+# API 进程内夹具证据的 `source_digest` 不同 → 表格来源的候选全部被判
+# EVIDENCE_NOT_IN_SCOPE → 只靠表格证据的 `nrm:weight:net:680:g:sku` 与两条容量候选
+# 整组消失。这里改成由 API 进程自己把字节写进容器内的 /tmp，再由宿主机 `cp` 出来，
+# 保证「上传的字节」与「回放证据引用的字节」逐字相同。
+# 导出只写容器内 /tmp，不写私有卷、不加任何挂载，也不改任何应用源码。
 services:
   db:
     ports: !reset []
   api:
     ports: !reset []
+    command:
+      - python
+      - -c
+      - |
+        import base64
+        import json
+        import os
+
+        import app.conflict_analysis as ca
+        import app.demo_samples as ds
+
+        target = "/tmp/listai-browser-fixtures"
+        os.makedirs(target, exist_ok=True)
+        payload = {"samples": {}, "demo": {}}
+        for sample_id in ca.FIXTURE_SAMPLE_IDS:
+            payload["samples"][sample_id] = [
+                {
+                    "name": item.title,
+                    "mime": item.mime_type,
+                    "b64": base64.b64encode(item.data).decode("ascii"),
+                }
+                for item in ca.fixture_materials(sample_id)
+            ]
+        for scenario in ds.VALID_SCENARIOS:
+            payload["demo"][scenario] = [
+                {
+                    "name": item.file_name,
+                    "mime": item.mime_type,
+                    "b64": base64.b64encode(item.data).decode("ascii"),
+                }
+                for item in ds.scenario_files(scenario)
+            ]
+        with open(os.path.join(target, "fixtures.json"), "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+
+        import app.serve
+
+        app.serve.main()
   web:
     networks:
       - default
