@@ -21,6 +21,17 @@ from typing import Any
 MAIN_NS = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
 OFFICE_REL_NS = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
 PACKAGE_REL_NS = "http://schemas.openxmlformats.org/package/2006/relationships"
+CONTENT_TYPES_NS = "http://schemas.openxmlformats.org/package/2006/content-types"
+
+# 工作簿部件与工作表部件的内容类型；资料格式探测要求工作簿声明带 spreadsheetml。
+WORKBOOK_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml"
+)
+WORKSHEET_CONTENT_TYPE = (
+    "application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml"
+)
+RELS_CONTENT_TYPE = "application/vnd.openxmlformats-package.relationships+xml"
+XML_CONTENT_TYPE = "application/xml"
 
 XLSX_MIME = "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet"
 TEXT_MIME = "text/plain"
@@ -144,14 +155,38 @@ def _column_letter(index: int) -> str:
     return letters
 
 
+def _content_types_xml(sheet_count: int) -> str:
+    """内容类型部件：资料格式探测按它判断这是不是一份可接受的 XLSX。"""
+    overrides = [
+        f'<Override PartName="/xl/workbook.xml" '
+        f'ContentType="{WORKBOOK_CONTENT_TYPE}"/>'
+    ]
+    overrides.extend(
+        f'<Override PartName="/xl/worksheets/sheet{index}.xml" '
+        f'ContentType="{WORKSHEET_CONTENT_TYPE}"/>'
+        for index in range(1, int(sheet_count) + 1)
+    )
+    return (
+        '<?xml version="1.0" encoding="UTF-8" standalone="yes"?>'
+        f'<Types xmlns="{CONTENT_TYPES_NS}">'
+        f'<Default Extension="rels" ContentType="{RELS_CONTENT_TYPE}"/>'
+        f'<Default Extension="xml" ContentType="{XML_CONTENT_TYPE}"/>'
+        + "".join(overrides)
+        + "</Types>"
+    )
+
+
 def build_xlsx(sheets: list[tuple[str, list[list[Any]]]]) -> bytes:
     """生成最小 XLSX 字节；字符串写内联字符串，数字写数值单元格。
 
     结构与 ``mapping.parse_workbook`` 读取的部件一致：
-    ``xl/workbook.xml``、``xl/_rels/workbook.xml.rels`` 与每张工作表一个部件。
+    ``[Content_Types].xml``、``xl/workbook.xml``、``xl/_rels/workbook.xml.rels``
+    与每张工作表一个部件。内容类型部件必须写出：资料上传的格式探测要求它存在，
+    否则内置演示报价表过不了真实上传端点。
     """
     buffer = io.BytesIO()
     with zipfile.ZipFile(buffer, "w", zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr("[Content_Types].xml", _content_types_xml(len(sheets)))
         relations: list[str] = []
         parts: list[tuple[str, str]] = []
         for index, (name, rows) in enumerate(sheets, start=1):
