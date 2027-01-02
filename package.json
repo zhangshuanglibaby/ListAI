@@ -17,6 +17,10 @@
     "test:workbench": "uv run pytest tests/test_workbench_contract.py -v",
     "test:image": "uv run pytest tests/test_image_contract.py -v",
     "test:workbench:integration": "uv run pytest tests/test_workbench_stack.py -v",
-    "test": "uv run pytest tests -v"
+    "test": "uv run pytest tests -v",
+    "test:browser": "uv run --no-sync python scripts/browser_regression.py"
+  },
+  "devDependencies": {
+    "playwright": "1.63.0"
   }
 }

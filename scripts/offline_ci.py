@@ -69,6 +69,7 @@ STAGE_LABELS = {
     "pytest": "单元测试 / 公开业务契约 / 离线评测 / Docker 端到端栈",
     "migration": "空库迁移",
     "policy": "硬约束",
+    "browser": "浏览器回归（#52 · Playwright 驱动真实页面）",
 }
 
 PYTEST_CATEGORIES = ("unit", "contracts", "evaluations", "stack")
@@ -858,6 +859,39 @@ def stage_policy(context: Context) -> None:
     )
 
 
+# --------------------------------------------------------------------------- 阶段：浏览器回归（#52）
+
+
+def stage_browser(context: Context) -> None:
+    """用 Playwright 驱动真实页面跑 #52 的两款背包交付流程。
+
+    只在显式传入 ``--browser`` 时执行；默认阶段列表与默认结论保持不变，
+    #54 既有基线不受影响。浏览器回归自带隔离库、隔离私有卷与零外发断言。
+    """
+    script = SCRIPTS_DIR / "browser_regression.py"
+    if not script.exists():
+        context.checks.append(
+            Check("browser", "browser", "not_run", "缺少 scripts/browser_regression.py")
+        )
+        return
+    code, output = run_command(
+        [sys.executable, str(script), "--runs", "1", "--json", str(context.log_dir / "browser.json")],
+        env=sanitized_env(context),
+        log_path=context.log_dir / "browser.log",
+    )
+    detail = redact(output[-600:])
+    if code == 0:
+        context.checks.append(
+            Check("browser", "browser", "passed", "浏览器回归全部断言成立（本地校验）")
+        )
+        return
+    if code == 2:
+        context.checks.append(Check("browser", "browser", "not_run", detail))
+        return
+    context.checks.append(Check("browser", "browser", "failed", detail))
+    context.new_failures.append("browser：#52 浏览器回归存在未成立的业务断言")
+
+
 # --------------------------------------------------------------------------- 报告
 
 
@@ -1102,6 +1136,11 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
         help="额外加载一条故意失败的测试夹具，用于核对失败定位与退出状态",
     )
     parser.add_argument(
+        "--browser",
+        action="store_true",
+        help="额外跑 #52 浏览器回归（Playwright 驱动真实页面；默认阶段列表不含它）",
+    )
+    parser.add_argument(
         "--write-baseline",
         action="store_true",
         help=(
@@ -1159,9 +1198,10 @@ def main(argv: list[str] | None = None) -> int:
     )
 
     try:
-        context.untested.append(
-            "浏览器端到端回归：未测（本轮不含浏览器自动化；前端只做编译与类型检查）"
-        )
+        if not args.browser:
+            context.untested.append(
+                "浏览器端到端回归：未测（本轮不含浏览器自动化；前端只做编译与类型检查）"
+            )
         context.untested.append(
             "真实模型调用、真实店铺、云对象存储、公开图链与平台发布：未测（默认回放，全程模拟）"
         )
@@ -1193,6 +1233,9 @@ def main(argv: list[str] | None = None) -> int:
                 stage_migration(context)
             elif stage == "policy":
                 stage_policy(context)
+
+        if args.browser:
+            stage_browser(context)
 
         if args.write_baseline and not write_baseline(context, Path(args.baseline)):
             return EXIT_INTERNAL
