@@ -40,9 +40,19 @@ ROOT = Path(__file__).resolve().parents[1]
 DEFAULT_BASELINE = ROOT / "scripts" / "offline_ci_baseline.json"
 
 # 高负载下会大面积转 ERROR 的 Docker 栈测试文件（坑 11 / 108 / 128 / 154 / 167）。
+#
+# 必须是**全部**会起 Compose 栈的测试文件，不能只列两个：2027-01-02 的真实抖动事件里，
+# 额外失败打在 `tests/test_supplier_stack.py::test_suppliers_table_exists` 上
+# （该文件单独重跑通过、日志含 4 个 DeadlockDetected），只列两个文件会把真抖动误判成「真实回归」。
+#
+# 放宽白名单不会掩盖真回归：判据仍要求日志含目录/锁类标记，且 `--confirm` 会把这些文件
+# 单独重跑、要求零新增失败才确认抖动。
 FLAKY_FILES = (
     "tests/test_bootstrap_stack.py",
     "tests/test_product_stack.py",
+    "tests/test_supplier_stack.py",
+    "tests/test_session_stack.py",
+    "tests/test_workbench_stack.py",
 )
 
 # Postgres 目录/锁类错误标记：出现即说明是并发建库竞态，不是业务回归。
