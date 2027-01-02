@@ -125,6 +125,8 @@ class FakeProducts:
     ProductStoreError = products_module.ProductStoreError
     DRAFT_STATUS = products_module.DRAFT_STATUS
     ARCHIVED_STATUS = products_module.ARCHIVED_STATUS
+    MAX_NAME_LENGTH = products_module.MAX_NAME_LENGTH
+    MAX_INTERNAL_CODE_LENGTH = products_module.MAX_INTERNAL_CODE_LENGTH
 
     def __init__(self) -> None:
         self.rows: dict[str, products_module.ProductRecord] = {}
@@ -495,12 +497,13 @@ def create_sku(
     body: dict[str, Any],
     idem_key: str,
     params: dict[str, Any] | None = None,
+    headers: dict[str, str] | None = None,
 ):
     path = f"{PRODUCTS_PATH}/{product_id}/skus"
     if params:
         query = "&".join(f"{key}={value}" for key, value in params.items())
         path = f"{path}?{query}"
-    return admin.post(path, body, idem_key)
+    return admin.post(path, body, idem_key, headers=headers)
 
 
 def option(name: str, value: str) -> dict[str, str]:

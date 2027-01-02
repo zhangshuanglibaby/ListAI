@@ -36,6 +36,7 @@ from test_task_contract import (
     FakeSessionStore,
     FakeWorkspace,
     assert_no_credentials,
+    fake_workspace,
 )
 
 TURNS_PATH = "/api/v1/assistant/turns"
