@@ -3613,7 +3613,8 @@ export async function runUnderstandingWorkflow(params: {
   scopeId?: string | null
   csrfToken: string
 }): Promise<UnderstandingWorkflowOutcome> {
-  const query = buildQuery({ scope_id: params.scopeId ?? null })
+  // 范围只能放进请求体：端点只读 payload.scope_id，查询串里的 scope_id 会被忽略，
+  // 非普通范围下商品必然查不到（PRODUCT_NOT_FOUND）。
   const body: Record<string, unknown> = {
     asset_ids: params.assetIds,
     image_id: params.imageId ?? null,
@@ -3623,10 +3624,11 @@ export async function runUnderstandingWorkflow(params: {
     task_id: params.taskId,
     input_generation: params.inputGeneration,
     input_revision: params.inputRevision,
+    scope_id: params.scopeId ?? null,
   }
   try {
     const response = await fetch(
-      `/api/v1/products/${encodeURIComponent(params.productId)}/understanding-workflow${query}`,
+      `/api/v1/products/${encodeURIComponent(params.productId)}/understanding-workflow`,
       {
         method: 'POST',
         headers: {

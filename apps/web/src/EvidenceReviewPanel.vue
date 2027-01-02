@@ -90,6 +90,90 @@ const currentIssue = computed<ReviewIssueState | null>(() => {
 const revision = computed(() => workspace.value?.profile.revision ?? 0)
 const focus = computed(() => workspace.value?.focus ?? null)
 
+// 适用规格：null 表示「审核人没有表达」，后端沿用候选原值；数组表示明确指定。
+// 默认值只能来自候选当前已有的 applicable_sku_ids —— 绝不默认「全部规格」，
+// 否则等于给了一条一键绕过覆盖闸门的捷径。
+const applicableSkuIds = ref<string[] | null>(null)
+
+interface SkuChoice {
+  sku_id: string
+  internal_code: string | null
+  options: { name: string; value: string }[]
+}
+
+function toSkuChoice(item: unknown): SkuChoice | null {
+  if (!item || typeof item !== 'object') return null
+  const record = item as Record<string, unknown>
+  const skuId = record.sku_id
+  if (typeof skuId !== 'string' || !skuId) return null
+  const rawOptions = Array.isArray(record.options) ? record.options : []
+  const options: { name: string; value: string }[] = []
+  for (const option of rawOptions) {
+    if (!option || typeof option !== 'object') continue
+    const entry = option as Record<string, unknown>
+    options.push({
+      name: typeof entry.name === 'string' ? entry.name : '',
+      value: typeof entry.value === 'string' ? entry.value : '',
+    })
+  }
+  return {
+    sku_id: skuId,
+    internal_code: typeof record.internal_code === 'string' ? record.internal_code : null,
+    options,
+  }
+}
+
+const skuChoices = computed<SkuChoice[]>(() => {
+  const items = Array.isArray(props.skus) ? props.skus : []
+  const choices: SkuChoice[] = []
+  for (const item of items) {
+    const choice = toSkuChoice(item)
+    if (choice !== null) choices.push(choice)
+  }
+  return choices
+})
+
+// 与 #18 / #19 面板同一套写法：规格编码 + 销售选项。
+function skuLabel(skuId: string): string {
+  const sku = skuChoices.value.find((item) => item.sku_id === skuId)
+  if (!sku) return `规格 ${skuId}`
+  const code = sku.internal_code ?? skuId
+  if (sku.options.length === 0) return `规格 ${code}（无销售选项）`
+  return `规格 ${code}（${sku.options.map((option) => `${option.name}: ${option.value}`).join(' / ')}）`
+}
+
+function applicableLabel(skuIds: string[]): string {
+  if (skuIds.length === 0) return '不分配到任何规格（范围未知）'
+  return skuIds.map(skuLabel).join('、')
+}
+
+// 候选当前已有的适用规格：这是唯一的默认值来源。
+const focusApplicableSkuIds = computed<string[]>(() => [
+  ...(focus.value?.applicable_sku_ids ?? []),
+])
+
+const selectedSkuIds = computed<string[]>(
+  () => applicableSkuIds.value ?? focusApplicableSkuIds.value,
+)
+
+// 候选引用了、本次规格清单里读不到的规格：如实列出，不静默丢弃。
+const unlistedSkuIds = computed<string[]>(() =>
+  selectedSkuIds.value.filter((skuId) => !skuChoices.value.some((sku) => sku.sku_id === skuId)),
+)
+
+function toggleApplicableSku(skuId: string, checked: boolean) {
+  const base = applicableSkuIds.value ?? focusApplicableSkuIds.value
+  const next = checked
+    ? Array.from(new Set([...base, skuId]))
+    : base.filter((item) => item !== skuId)
+  applicableSkuIds.value = next
+}
+
+function onApplicableSkuChange(skuId: string, event: Event) {
+  const target = event.target as HTMLInputElement | null
+  toggleApplicableSku(skuId, target?.checked === true)
+}
+
 function applyDraft(source: ReviewUnsubmittedDraft) {
   // 旧页冲突：未提交内容必须保留，用户可以在最新修订上重新提交。
   draft.value = source
@@ -101,6 +185,9 @@ function applyDraft(source: ReviewUnsubmittedDraft) {
     correctedCaliber.value = source.corrected_caliber
   }
   if (typeof source.corrected_scope === 'string') correctedScope.value = source.corrected_scope
+  if (Array.isArray(source.applicable_sku_ids)) {
+    applicableSkuIds.value = [...source.applicable_sku_ids]
+  }
   if (source.recheck_passed === true) recheckPassed.value = 'true'
   if (source.recheck_passed === false) recheckPassed.value = 'false'
 }
@@ -142,6 +229,8 @@ async function loadWorkspace() {
     return
   }
   workspace.value = detail.data
+  // 换了候选就回到「未表达」：适用范围必须由审核人针对当前候选重新确认。
+  applicableSkuIds.value = null
   if (!selectedCandidateId.value && detail.data.focus) {
     selectedCandidateId.value = detail.data.focus.candidate_id
   }
@@ -214,6 +303,8 @@ async function submit() {
     correctedUnit: correctedUnit.value || null,
     correctedCaliber: correctedCaliber.value || null,
     correctedScope: correctedScope.value || null,
+    // 只有「修正」决定会改写适用范围；其余决定不传，由后端沿用候选原值。
+    applicableSkuIds: decision.value === 'correct' ? applicableSkuIds.value : null,
     recheckPassed:
       recheckPassed.value === '' ? null : recheckPassed.value === 'true' ? true : false,
     filters: filters.value,
@@ -246,6 +337,7 @@ async function submit() {
   correctedCaliber.value = ''
   correctedScope.value = ''
   recheckPassed.value = ''
+  applicableSkuIds.value = null
   await loadWorkspace()
 }
 
@@ -260,6 +352,7 @@ watch(
     message.value = ''
     draft.value = null
     staleRevision.value = null
+    applicableSkuIds.value = null
   },
 )
 
@@ -498,6 +591,36 @@ watch(
           修正适用范围
           <input v-model="correctedScope" data-testid="review-corrected-scope" />
         </label>
+        <fieldset
+          v-if="decision === 'correct'"
+          class="applicable"
+          data-testid="review-applicable-skus"
+        >
+          <legend>适用规格</legend>
+          <p class="meta" data-testid="review-applicable-default">
+            默认保持候选原有的适用规格：{{ applicableLabel(focusApplicableSkuIds) }}。
+            只有勾选变更才会改写这条事实适用的在册规格；覆盖是否充分仍由后端按必填字段规则判定。
+          </p>
+          <label
+            v-for="sku in skuChoices"
+            :key="sku.sku_id"
+            class="sku-choice"
+            :data-testid="`review-applicable-sku-${sku.sku_id}`"
+          >
+            <input
+              type="checkbox"
+              :checked="selectedSkuIds.includes(sku.sku_id)"
+              @change="onApplicableSkuChange(sku.sku_id, $event)"
+            />
+            {{ skuLabel(sku.sku_id) }}
+          </label>
+          <p v-if="!skuChoices.length" class="meta">
+            本次没有读到在册规格清单，无法改写适用规格；保持候选原值。
+          </p>
+          <p v-if="unlistedSkuIds.length" class="meta" data-testid="review-applicable-unlisted">
+            候选引用了本次规格清单之外的规格：{{ unlistedSkuIds.join('、') }}（保持原样，不静默丢弃）。
+          </p>
+        </fieldset>
         <label v-if="decision === 'recheck'">
           复查结论
           <select v-model="recheckPassed" data-testid="review-recheck">
@@ -642,6 +765,18 @@ watch(
 .plain-list {
   list-style: none;
   padding-left: 0;
+  font-size: 12px;
+}
+
+.applicable {
+  border: 1px solid #e5e9f0;
+  border-radius: 4px;
+  padding: 8px;
+  font-size: 12px;
+}
+
+.sku-choice {
+  display: block;
   font-size: 12px;
 }
 
